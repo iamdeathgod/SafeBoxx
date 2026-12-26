@@ -1,5 +1,5 @@
 #define MyAppName "SafeBox"
-#define MyAppVersion "0.2.1"
+#define MyAppVersion "0.3.0"
 #define MyAppPublisher "SafeBox Contributors"
 #define MyAppExeName "safebox-gui.exe"
 
