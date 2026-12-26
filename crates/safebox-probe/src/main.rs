@@ -139,11 +139,20 @@ fn main() -> ExitCode {
     println!("=== SafeBox Isolation Probe ===");
     inspect_self_token();
 
-    // 0. Sanity check: verify we CAN write inside our own container working directory.
+    // 0. Sanity check: verify whether we can write inside our current working directory.
     let self_write_path = cwd.join("container_write_ok.txt");
     match fs::write(&self_write_path, b"hello from inside container") {
         Ok(()) => println!("SELF_WRITE: OK ({})", self_write_path.display()),
         Err(e) => println!("SELF_WRITE: FAIL ({e})"),
+    }
+
+    // 0b. Verify SafeBox's scratch TEMP directory is writable (used by InPlaceReadOnly mode).
+    if let Ok(temp_dir) = env::var("TEMP") {
+        let scratch_file = PathBuf::from(&temp_dir).join("scratch_write_ok.txt");
+        match fs::write(&scratch_file, b"hello scratch") {
+            Ok(()) => println!("TEST_SCRATCH_WRITE: OK ({})", scratch_file.display()),
+            Err(e) => println!("TEST_SCRATCH_WRITE: FAIL ({e})"),
+        }
     }
 
     // 1. Try to read a file in user's Documents folder.

@@ -22,16 +22,19 @@ use windows::Win32::Storage::FileSystem::{
 };
 use windows::core::PCWSTR;
 
-use crate::acl::grant_container_folder_access;
+use crate::acl::{
+    grant_container_folder_access, grant_readonly_in_place_access, revoke_sid_access,
+};
 use crate::appcontainer::{
-    OwnedHandle, create_new_profile, delete_profile, sanitize_display_text, to_wide_null,
-    try_to_wide_null,
+    OwnedHandle, create_new_profile, delete_profile, derive_sid, sanitize_display_text,
+    to_wide_null, try_to_wide_null,
 };
 use crate::error::{Result, SafeBoxError};
 
 const MAX_COPY_DEPTH: usize = 32;
 const MAX_COPY_FILES: usize = 10_000;
 const MAX_COPY_BYTES: u64 = 2 * 1024 * 1024 * 1024;
+const COPY_BUF_BYTES: usize = 1024 * 1024;
 
 pub const MIN_MEMORY_LIMIT_MB: u32 = 16;
 pub const MAX_MEMORY_LIMIT_MB: u32 = 32 * 1024;
@@ -39,6 +42,22 @@ pub const MIN_PROCESS_LIMIT: u32 = 1;
 pub const MAX_PROCESS_LIMIT: u32 = 1024;
 pub const MIN_TIMEOUT_SECS: u64 = 1;
 pub const MAX_TIMEOUT_SECS: u64 = 86_400;
+
+/// Preset RAM/process limits suited for large apps and games (network/clipboard remain opt-in).
+pub const GAME_PRESET_MEMORY_MB: u32 = 16 * 1024;
+pub const GAME_PRESET_PROCESSES: u32 = 128;
+
+/// How a container accesses its application files.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ContainerMode {
+    /// Files are copied into SafeBox's isolated container folder (default for small apps).
+    #[default]
+    Copy,
+    /// Source folder is mounted in-place with Read & Execute only (instant, zero extra disk).
+    /// Writes go only to SafeBox's small scratch folder (`LOCALAPPDATA`, `TEMP`, `TMP`).
+    InPlaceReadOnly,
+}
 
 /// Per-container sandbox policy overrides. The default matches SafeBox's strict zero-capability
 /// baseline with clipboard blocked and conservative memory/process caps.
@@ -66,9 +85,12 @@ pub struct ContainerMeta {
     pub id: String,
     pub name: String,
     pub profile_name: String,
-    /// Relative path to the entry executable inside the container folder.
+    /// Relative path to the entry executable inside the container/source folder.
     pub entry_exe: String,
     pub source_path: String,
+    /// How application files are mounted (`copy` vs `in_place_read_only`).
+    #[serde(default)]
+    pub mode: ContainerMode,
     /// Optional command-line arguments passed when launching from the GUI.
     #[serde(default)]
     pub args: String,
@@ -87,6 +109,7 @@ pub struct ContainerMeta {
 }
 
 impl ContainerMeta {
+    /// Returns SafeBox's owned writable container/scratch directory under `%LOCALAPPDATA%\SafeBox\containers\<id>`.
     pub fn folder_path(&self) -> Result<PathBuf> {
         if !is_safe_id(&self.id) {
             return Err(SafeBoxError::InvalidPath(format!(
@@ -98,10 +121,13 @@ impl ContainerMeta {
     }
 
     pub fn exe_path(&self) -> Result<PathBuf> {
-        let folder = self.folder_path()?;
         let rel = Path::new(&self.entry_exe);
         validate_relative_safe_path(rel)?;
-        Ok(folder.join(rel))
+        let base = match self.mode {
+            ContainerMode::Copy => self.folder_path()?,
+            ContainerMode::InPlaceReadOnly => PathBuf::from(&self.source_path),
+        };
+        Ok(base.join(rel))
     }
 }
 
@@ -272,13 +298,127 @@ pub fn validate_meta(meta: &ContainerMeta, expected_id: Option<&str>) -> Result<
         || meta.notes.contains('\0')
         || meta.entry_exe.contains('\0')
         || meta.profile_name.contains('\0')
+        || meta.source_path.contains('\0')
     {
         return Err(SafeBoxError::InvalidPath(
             "metadata field contains an embedded NUL character".into(),
         ));
     }
+    if meta.mode == ContainerMode::InPlaceReadOnly && meta.source_path.trim().is_empty() {
+        return Err(SafeBoxError::InvalidPath(
+            "in_place_read_only container must have a non-empty source_path".into(),
+        ));
+    }
     validate_relative_safe_path(Path::new(&meta.entry_exe))?;
     validate_policy(&meta.policy)?;
+    Ok(())
+}
+
+/// Validates that `dir` is safe to mount in-place with Read & Execute ACE for an AppContainer SID.
+/// Rejects drive/UNC roots, reparse points, SafeBox's own data directory, Windows directories,
+/// broad user/program roots (and their ancestors), and credential directories (`.ssh`, `.gnupg`, `.aws`).
+pub fn validate_in_place_source(dir: &Path) -> Result<()> {
+    if dir.as_os_str().is_empty() {
+        return Err(SafeBoxError::InvalidPath(
+            "in-place source directory must not be empty".into(),
+        ));
+    }
+    if dir.to_string_lossy().contains('\0') {
+        return Err(SafeBoxError::InvalidPath(
+            "in-place source directory contains an embedded NUL character".into(),
+        ));
+    }
+    if !dir.is_dir() {
+        return Err(SafeBoxError::InvalidPath(format!(
+            "in-place source must be an existing directory: {}",
+            dir.display()
+        )));
+    }
+    if is_reparse_point(dir)? {
+        return Err(SafeBoxError::ReparsePointRejected(
+            dir.display().to_string(),
+        ));
+    }
+    ensure_ancestors_no_reparse_points(dir)?;
+
+    let norm = normalize_win_path(dir);
+    // Reject drive root (e.g. "c:\") or UNC share root (e.g. "\\server\share").
+    let is_drive_root = norm.len() <= 3 && norm.as_bytes().get(1) == Some(&b':');
+    let is_unc_root =
+        norm.starts_with(r"\\") && norm.trim_start_matches('\\').matches('\\').count() <= 1;
+    if is_drive_root || is_unc_root {
+        return Err(SafeBoxError::InvalidPath(format!(
+            "refusing to mount drive or share root in-place: {}",
+            dir.display()
+        )));
+    }
+
+    let sb_root = safebox_root()?;
+    if is_same_or_ancestor(dir, &sb_root) || is_same_or_ancestor(&sb_root, dir) {
+        return Err(SafeBoxError::InvalidPath(format!(
+            "refusing to mount SafeBox data directory or ancestor in-place: {}",
+            dir.display()
+        )));
+    }
+
+    let mut exact_or_ancestor_blocked: Vec<PathBuf> = Vec::new();
+    let mut subtree_blocked: Vec<PathBuf> = Vec::new();
+
+    for var in ["WINDIR", "SystemRoot"] {
+        if let Some(v) = std::env::var_os(var) {
+            subtree_blocked.push(PathBuf::from(v));
+        }
+    }
+    if let Some(sys_drive) = std::env::var_os("SystemDrive") {
+        let users = PathBuf::from(format!("{}\\Users", sys_drive.to_string_lossy()));
+        exact_or_ancestor_blocked.push(users);
+    }
+    for var in [
+        "USERPROFILE",
+        "LOCALAPPDATA",
+        "APPDATA",
+        "ProgramData",
+        "ProgramFiles",
+        "ProgramFiles(x86)",
+    ] {
+        if let Some(v) = std::env::var_os(var) {
+            exact_or_ancestor_blocked.push(PathBuf::from(v));
+        }
+    }
+    if let Some(profile) = std::env::var_os("USERPROFILE") {
+        let p = PathBuf::from(profile);
+        for folder in [
+            "Documents",
+            "Desktop",
+            "Downloads",
+            "Pictures",
+            "Videos",
+            "Music",
+        ] {
+            exact_or_ancestor_blocked.push(p.join(folder));
+        }
+        for secret in [".ssh", ".gnupg", ".aws"] {
+            subtree_blocked.push(p.join(secret));
+        }
+    }
+
+    for blocked in &subtree_blocked {
+        if is_same_or_ancestor(dir, blocked) || is_same_or_ancestor(blocked, dir) {
+            return Err(SafeBoxError::InvalidPath(format!(
+                "refusing to mount protected OS or credential directory in-place: {}",
+                dir.display()
+            )));
+        }
+    }
+    for blocked in &exact_or_ancestor_blocked {
+        if is_same_or_ancestor(dir, blocked) {
+            return Err(SafeBoxError::InvalidPath(format!(
+                "refusing to mount broad root directory in-place (select an app subfolder instead): {}",
+                dir.display()
+            )));
+        }
+    }
+
     Ok(())
 }
 
@@ -662,26 +802,25 @@ impl CopyBudget {
     }
 }
 
+fn normalize_win_path(path: &Path) -> String {
+    let raw = std::path::absolute(path)
+        .unwrap_or_else(|_| path.to_path_buf())
+        .to_string_lossy()
+        .to_ascii_lowercase();
+    let stripped = if let Some(rest) = raw.strip_prefix(r"\\?\unc\") {
+        format!(r"\\{rest}")
+    } else {
+        raw.strip_prefix(r"\\?\").unwrap_or(&raw).to_string()
+    };
+    stripped.trim_end_matches('\\').to_string()
+}
+
 fn is_same_or_ancestor(ancestor: &Path, candidate: &Path) -> bool {
-    let anc_norm = std::path::absolute(ancestor)
-        .unwrap_or_else(|_| ancestor.to_path_buf())
-        .to_string_lossy()
-        .to_ascii_lowercase();
-    let cand_norm = std::path::absolute(candidate)
-        .unwrap_or_else(|_| candidate.to_path_buf())
-        .to_string_lossy()
-        .to_ascii_lowercase();
-    let anc_clean = anc_norm
-        .strip_prefix(r"\\?\")
-        .unwrap_or(&anc_norm)
-        .trim_end_matches('\\');
-    let cand_clean = cand_norm
-        .strip_prefix(r"\\?\")
-        .unwrap_or(&cand_norm)
-        .trim_end_matches('\\');
+    let anc_clean = normalize_win_path(ancestor);
+    let cand_clean = normalize_win_path(candidate);
     cand_clean == anc_clean
         || cand_clean
-            .strip_prefix(anc_clean)
+            .strip_prefix(&anc_clean)
             .is_some_and(|rest| rest.starts_with('\\'))
 }
 
@@ -765,13 +904,24 @@ fn copy_no_follow(src: &Path, dst: &Path, depth: usize, budget: &mut CopyBudget)
             .open(&dst_ext)?;
 
         let remaining = MAX_COPY_BYTES.saturating_sub(budget.bytes_copied);
-        let mut limited = Read::by_ref(&mut reader).take(remaining.saturating_add(1));
-        let copied = io::copy(&mut limited, &mut writer)?;
-        if copied > remaining {
-            return Err(SafeBoxError::InvalidPath(format!(
-                "import exceeds maximum total size ({} MiB)",
-                MAX_COPY_BYTES / (1024 * 1024)
-            )));
+        let mut copy_buf = vec![0u8; COPY_BUF_BYTES];
+        let mut copied: u64 = 0;
+        loop {
+            match reader.read(&mut copy_buf) {
+                Ok(0) => break,
+                Ok(n) => {
+                    copied = copied.saturating_add(n as u64);
+                    if copied > remaining {
+                        return Err(SafeBoxError::InvalidPath(format!(
+                            "import exceeds maximum total size ({} MiB)",
+                            MAX_COPY_BYTES / (1024 * 1024)
+                        )));
+                    }
+                    writer.write_all(&copy_buf[..n])?;
+                }
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                Err(e) => return Err(SafeBoxError::Io(e)),
+            }
         }
         budget.bytes_copied += copied;
         writer.flush()?;
@@ -979,6 +1129,7 @@ pub fn import_app(source: &Path, preferred_entry: Option<&str>) -> Result<Contai
             profile_name: profile_name.clone(),
             entry_exe,
             source_path: source.display().to_string(),
+            mode: ContainerMode::Copy,
             args: String::new(),
             policy: ContainerPolicy::default(),
             notes: String::new(),
@@ -994,6 +1145,93 @@ pub fn import_app(source: &Path, preferred_entry: Option<&str>) -> Result<Contai
         // Best-effort rollback so failed imports do not leave stale profiles or folders.
         let _ = delete_profile(&profile_name);
         let _ = remove_no_follow(&container_dir);
+        let _ = fs::remove_file(m_root.join(format!("{id}.json")));
+        return Err(err);
+    }
+
+    setup
+}
+
+/// Mounts an existing application/game folder **in-place with Read & Execute only** (zero copy,
+/// zero extra disk space). Writes from the sandboxed app go only to SafeBox's small scratch folder
+/// (`%LOCALAPPDATA%\SafeBox\containers\<id>`). Revokes the added ACE cleanly on delete or rollback.
+pub fn import_in_place(folder: &Path, preferred_entry: Option<&str>) -> Result<ContainerMeta> {
+    validate_in_place_source(folder)?;
+
+    let entry_exe = if let Some(pref) = preferred_entry {
+        validate_relative_safe_path(Path::new(pref))?;
+        let candidate = folder.join(pref);
+        ensure_no_reparse_points(folder, &candidate)?;
+        if !candidate.is_file() {
+            return Err(SafeBoxError::InvalidPath(format!(
+                "entry executable '{}' not found in source folder",
+                pref
+            )));
+        }
+        if !pref.to_ascii_lowercase().ends_with(".exe") {
+            return Err(SafeBoxError::InvalidPath(format!(
+                "entry executable must have an .exe extension: {pref}"
+            )));
+        }
+        pref.to_string()
+    } else {
+        let exes = find_executables(folder)?;
+        if exes.is_empty() {
+            return Err(SafeBoxError::InvalidPath(
+                "no .exe file found inside source folder".into(),
+            ));
+        }
+        exes[0].clone()
+    };
+
+    let c_root = containers_root()?;
+    let m_root = meta_root()?;
+    fs::create_dir_all(&c_root)?;
+    fs::create_dir_all(&m_root)?;
+    ensure_ancestors_no_reparse_points(&c_root)?;
+    ensure_ancestors_no_reparse_points(&m_root)?;
+
+    let id = Uuid::new_v4().simple().to_string();
+    let profile_name = expected_profile_name(&id);
+    let raw_name = folder
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "App".to_string());
+    let display_name = sanitize_display_text(&raw_name, 128);
+
+    let scratch_dir = c_root.join(&id);
+    fs::create_dir(&scratch_dir)?;
+
+    let mut granted_source_ace = false;
+    let setup = (|| -> Result<ContainerMeta> {
+        let sid = create_new_profile(&profile_name, &display_name)?;
+        grant_container_folder_access(&scratch_dir, sid.as_psid())?;
+        grant_readonly_in_place_access(folder, sid.as_psid())?;
+        granted_source_ace = true;
+
+        let meta = ContainerMeta {
+            id: id.clone(),
+            name: display_name,
+            profile_name: profile_name.clone(),
+            entry_exe,
+            source_path: folder.display().to_string(),
+            mode: ContainerMode::InPlaceReadOnly,
+            args: String::new(),
+            policy: ContainerPolicy::default(),
+            notes: String::new(),
+            last_run_unix: None,
+            last_exit_code: None,
+        };
+        save_meta(&meta)?;
+        Ok(meta)
+    })();
+
+    if let Err(err) = setup {
+        if granted_source_ace && let Ok(sid) = derive_sid(&profile_name) {
+            let _ = revoke_sid_access(folder, sid.as_psid());
+        }
+        let _ = delete_profile(&profile_name);
+        let _ = remove_no_follow(&scratch_dir);
         let _ = fs::remove_file(m_root.join(format!("{id}.json")));
         return Err(err);
     }
@@ -1103,6 +1341,18 @@ pub fn delete_container(id: &str) -> Result<()> {
 
     // Defense in depth: verify deletion target is strictly a direct child of containers_root.
     verify_direct_child_of(&root, &folder)?;
+
+    // For in-place read-only mounts, revoke our AppContainer SID ACE from the original folder
+    // (never deleting the user's source files and never following a reparse point if swapped).
+    if meta.mode == ContainerMode::InPlaceReadOnly {
+        let source = PathBuf::from(&meta.source_path);
+        if source.is_dir()
+            && !is_reparse_point(&source).unwrap_or(true)
+            && let Ok(sid) = derive_sid(&meta.profile_name)
+        {
+            let _ = revoke_sid_access(&source, sid.as_psid());
+        }
+    }
 
     if folder.exists() || is_reparse_point(&folder).unwrap_or(false) {
         remove_no_follow(&folder)?;
@@ -1239,12 +1489,22 @@ pub fn reset_container(id: &str) -> Result<ContainerMeta> {
     let container_dir = meta.folder_path()?;
     verify_direct_child_of(&root, &container_dir)?;
 
+    if meta.mode == ContainerMode::InPlaceReadOnly {
+        if container_dir.exists() || is_reparse_point(&container_dir).unwrap_or(false) {
+            remove_no_follow(&container_dir)?;
+        }
+        fs::create_dir(&container_dir)?;
+        let sid = derive_sid(&meta.profile_name)?;
+        grant_container_folder_access(&container_dir, sid.as_psid())?;
+        return Ok(meta);
+    }
+
     if container_dir.exists() || is_reparse_point(&container_dir).unwrap_or(false) {
         remove_no_follow(&container_dir)?;
     }
     fs::create_dir(&container_dir)?;
 
-    let sid = crate::appcontainer::derive_sid(&meta.profile_name)?;
+    let sid = derive_sid(&meta.profile_name)?;
     grant_container_folder_access(&container_dir, sid.as_psid())?;
 
     let mut budget = CopyBudget::new();
@@ -1381,6 +1641,7 @@ mod tests {
             profile_name: expected_profile_name(id),
             entry_exe: "app.exe".to_string(),
             source_path: r"C:\Temp\app.exe".to_string(),
+            mode: ContainerMode::Copy,
             args: String::new(),
             policy: ContainerPolicy::default(),
             notes: String::new(),
@@ -1388,6 +1649,16 @@ mod tests {
             last_exit_code: None,
         };
         assert!(validate_meta(&valid, Some(id)).is_ok());
+
+        let mut bad_inplace = valid.clone();
+        bad_inplace.mode = ContainerMode::InPlaceReadOnly;
+        bad_inplace.source_path = String::new();
+        assert!(validate_meta(&bad_inplace, Some(id)).is_err());
+
+        let mut ok_inplace = valid.clone();
+        ok_inplace.mode = ContainerMode::InPlaceReadOnly;
+        ok_inplace.source_path = r"D:\Games\BigGame".to_string();
+        assert!(validate_meta(&ok_inplace, Some(id)).is_ok());
 
         let mut bad_mem = valid.clone();
         bad_mem.policy.max_memory_mb = Some(4);

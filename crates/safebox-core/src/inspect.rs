@@ -370,6 +370,8 @@ pub fn inspect_executable(path: &Path) -> Result<ExeInspection> {
 pub struct FileDigest {
     pub size: u64,
     pub sha256: String,
+    #[serde(default)]
+    pub mtime_ns: u64,
 }
 
 pub type DirectorySnapshot = BTreeMap<String, FileDigest>;
@@ -394,9 +396,29 @@ impl ActivityDiff {
     }
 }
 
+fn file_mtime_ns(meta: &fs::Metadata) -> u64 {
+    meta.modified()
+        .ok()
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map(|d| {
+            (d.as_secs())
+                .saturating_mul(1_000_000_000)
+                .saturating_add(d.subsec_nanos() as u64)
+        })
+        .unwrap_or(0)
+}
+
+/// Full directory snapshot hashing every file (strict, best for small folders).
 pub fn snapshot_directory(root: &Path) -> Result<DirectorySnapshot> {
     let mut out = DirectorySnapshot::new();
-    snapshot_inner(root, root, 0, &mut out)?;
+    snapshot_inner(root, root, 0, true, &mut out)?;
+    Ok(out)
+}
+
+/// Fast metadata-only snapshot recording `(size, mtime)` without hashing every file.
+pub fn snapshot_directory_fast(root: &Path) -> Result<DirectorySnapshot> {
+    let mut out = DirectorySnapshot::new();
+    snapshot_inner(root, root, 0, false, &mut out)?;
     Ok(out)
 }
 
@@ -404,6 +426,7 @@ fn snapshot_inner(
     root: &Path,
     cur: &Path,
     depth: usize,
+    compute_hash: bool,
     out: &mut DirectorySnapshot,
 ) -> Result<()> {
     if depth > MAX_SNAPSHOT_DEPTH || out.len() >= MAX_SNAPSHOT_FILES {
@@ -429,14 +452,27 @@ fn snapshot_inner(
             continue;
         };
         if ft.is_dir() {
-            snapshot_inner(root, &path, depth + 1, out)?;
+            snapshot_inner(root, &path, depth + 1, compute_hash, out)?;
         } else if ft.is_file()
             && let Ok(rel) = path.strip_prefix(root)
-            && let Ok((size, sha256)) = hash_file_sha256(&path)
+            && let Ok(meta) = entry.metadata()
         {
+            let mtime_ns = file_mtime_ns(&meta);
+            let (size, sha256) = if compute_hash {
+                match hash_file_sha256(&path) {
+                    Ok(res) => res,
+                    Err(_) => continue,
+                }
+            } else {
+                (meta.len(), String::new())
+            };
             out.insert(
                 rel.to_string_lossy().replace('/', "\\"),
-                FileDigest { size, sha256 },
+                FileDigest {
+                    size,
+                    sha256,
+                    mtime_ns,
+                },
             );
         }
     }
@@ -467,6 +503,24 @@ pub fn diff_snapshots(before: &DirectorySnapshot, after: &DirectorySnapshot) -> 
                 size: before_d.size,
                 sha256: before_d.sha256.clone(),
             });
+        }
+    }
+    diff
+}
+
+/// Diffs two fast `(size, mtime)` snapshots and computes SHA-256 lazily ONLY for created or
+/// modified files inside `root`, making post-run diffs fast even on large containers.
+pub fn diff_snapshots_lazy(
+    root: &Path,
+    before: &DirectorySnapshot,
+    after: &DirectorySnapshot,
+) -> ActivityDiff {
+    let mut diff = diff_snapshots(before, after);
+    for entry in diff.created.iter_mut().chain(diff.modified.iter_mut()) {
+        if entry.sha256.is_empty()
+            && let Ok((_, sha)) = hash_file_sha256(&root.join(&entry.path))
+        {
+            entry.sha256 = sha;
         }
     }
     diff
@@ -566,6 +620,7 @@ mod tests {
             FileDigest {
                 size: 10,
                 sha256: "aaa".into(),
+                mtime_ns: 1,
             },
         );
         before.insert(
@@ -573,6 +628,7 @@ mod tests {
             FileDigest {
                 size: 5,
                 sha256: "bbb".into(),
+                mtime_ns: 1,
             },
         );
         before.insert(
@@ -580,6 +636,7 @@ mod tests {
             FileDigest {
                 size: 3,
                 sha256: "ccc".into(),
+                mtime_ns: 1,
             },
         );
 
@@ -589,6 +646,7 @@ mod tests {
             FileDigest {
                 size: 10,
                 sha256: "aaa".into(),
+                mtime_ns: 1,
             },
         );
         after.insert(
@@ -596,6 +654,7 @@ mod tests {
             FileDigest {
                 size: 9,
                 sha256: "bbb2".into(),
+                mtime_ns: 2,
             },
         );
         after.insert(
@@ -603,6 +662,7 @@ mod tests {
             FileDigest {
                 size: 7,
                 sha256: "ddd".into(),
+                mtime_ns: 2,
             },
         );
 

@@ -28,7 +28,10 @@ use crate::appcontainer::{
 };
 use crate::error::{Result, SafeBoxError};
 use crate::job::JobObject;
-use crate::storage::{ContainerLock, ContainerMeta, ensure_no_reparse_points, validate_meta};
+use crate::storage::{
+    ContainerLock, ContainerMeta, ContainerMode, ensure_ancestors_no_reparse_points,
+    ensure_no_reparse_points, validate_in_place_source, validate_meta,
+};
 use crate::token::{
     SE_GROUP_ENABLED, TokenStatus, create_non_admin_token, internet_client_capability_sid,
     is_current_process_elevated, verify_isolated_token,
@@ -480,8 +483,20 @@ pub fn launch_container(meta: &ContainerMeta, opts: &LaunchOptions) -> Result<Ru
         )));
     }
 
-    // Refuse to launch if any ancestor, container folder, or exe path traverses a reparse point.
-    ensure_no_reparse_points(&container_dir, &exe_path)?;
+    // Refuse to launch if any ancestor, container scratch folder, or exe path traverses a reparse point.
+    ensure_ancestors_no_reparse_points(&container_dir)?;
+    let launch_cwd = match meta.mode {
+        ContainerMode::Copy => {
+            ensure_no_reparse_points(&container_dir, &exe_path)?;
+            container_dir.clone()
+        }
+        ContainerMode::InPlaceReadOnly => {
+            let source_dir = std::path::PathBuf::from(&meta.source_path);
+            validate_in_place_source(&source_dir)?;
+            ensure_no_reparse_points(&source_dir, &exe_path)?;
+            source_dir
+        }
+    };
 
     // 1. Derive AppContainer SID (must correspond to the container's dedicated profile).
     let sid = derive_sid(&meta.profile_name)?;
@@ -595,7 +610,7 @@ pub fn launch_container(meta: &ContainerMeta, opts: &LaunchOptions) -> Result<Ru
 
     let exe_w = try_to_wide_null(&exe_path)?;
     let mut cmd_w = try_to_wide_null(format_cmdline(&exe_path, &opts.args))?;
-    let cwd_w = try_to_wide_null(&container_dir)?;
+    let cwd_w = try_to_wide_null(&launch_cwd)?;
     let env_block = build_sanitized_environment(&container_dir, sid.as_psid())?;
 
     let mut pi = PROCESS_INFORMATION::default();

@@ -644,3 +644,189 @@ fn cli_info_json_add_export_reset_and_prune() {
     assert!(!orphan_dir.exists(), "orphan folder should be deleted");
     assert!(folder.exists(), "active valid container must survive prune");
 }
+
+#[test]
+fn in_place_read_only_launches_blocks_writes_and_revokes_acl() {
+    let cli = cli_path();
+    let probe = probe_path();
+
+    let suffix = Uuid::new_v4().simple().to_string();
+    let base = std::env::temp_dir().join(format!("safebox_it_inplace_{suffix}"));
+    let src_app = base.join("big_app");
+    fs::create_dir_all(&src_app).expect("create src_app");
+    let _base_guard = CleanupDir(base.clone());
+
+    fs::copy(&probe, src_app.join("safebox-probe.exe")).expect("copy probe");
+    let asset = src_app.join("asset.txt");
+    fs::write(&asset, b"IMMUTABLE_ASSET").expect("write asset");
+
+    let docs_dir =
+        PathBuf::from(std::env::var_os("USERPROFILE").expect("USERPROFILE")).join("Documents");
+    let canary = docs_dir.join(format!("safebox_ip_canary_{suffix}.txt"));
+    fs::write(&canary, b"IP_SECRET").expect("write canary");
+    let _canary_guard = CleanupFile(canary.clone());
+    let outside = base.join("escape.txt");
+
+    // 1. Mount in-place read-only with --game-preset (16 GiB RAM, 128 procs).
+    let import_out = Command::new(&cli)
+        .args([
+            "import",
+            "--in-place",
+            "--game-preset",
+            &src_app.to_string_lossy(),
+        ])
+        .output()
+        .expect("import --in-place");
+    let import_stdout = String::from_utf8_lossy(&import_out.stdout);
+    let import_stderr = String::from_utf8_lossy(&import_out.stderr);
+    assert!(
+        import_out.status.success(),
+        "import --in-place failed:\nstdout:\n{import_stdout}\nstderr:\n{import_stderr}"
+    );
+    let id = parse_field(&import_stdout, "id");
+    let scratch = PathBuf::from(parse_field(&import_stdout, "folder"));
+    let mut guard = CleanupContainer {
+        cli: cli.clone(),
+        id: id.clone(),
+        active: true,
+    };
+
+    // 2. Verify info --json reflects in_place_read_only and game preset limits.
+    let info_out = Command::new(&cli)
+        .args(["info", &id, "--json"])
+        .output()
+        .expect("info --json");
+    assert!(info_out.status.success());
+    let info_json: serde_json::Value =
+        serde_json::from_slice(&info_out.stdout).expect("parse info json");
+    assert_eq!(info_json["meta"]["mode"], "in_place_read_only");
+    assert_eq!(info_json["meta"]["policy"]["max_memory_mb"], 16384);
+    assert_eq!(info_json["meta"]["policy"]["max_processes"], 128);
+
+    // 3. Verify ONLY RX ACE was added for this container's AppContainer SID on src_app.
+    let acl_before = Command::new("icacls")
+        .arg(&src_app)
+        .output()
+        .expect("icacls");
+    let acl_before_txt = String::from_utf8_lossy(&acl_before.stdout);
+    let container_sid = acl_before_txt
+        .lines()
+        .find_map(|l| {
+            let idx = l.find("S-1-15-2-")?;
+            let rest = &l[idx..];
+            Some(rest.split(':').next()?.trim().to_string())
+        })
+        .expect("expected AppContainer SID ACE on in-place source folder");
+    for line in acl_before_txt
+        .lines()
+        .filter(|l| l.contains(&container_sid))
+    {
+        assert!(
+            line.contains("(RX)"),
+            "expected RX permission on in-place ACE, got: {line}"
+        );
+        assert!(
+            !line.contains("(F)") && !line.contains("(M)") && !line.contains("(W)"),
+            "in-place ACE must be strictly read-only, got: {line}"
+        );
+    }
+
+    // 4. Run probe inside container: writes to src_app must FAIL, scratch TEMP write must SUCCEED.
+    let run_out = Command::new(&cli)
+        .env("SAFEBOX_CANARY_SECRET", "TOP_SECRET_IP")
+        .args([
+            "run",
+            &id,
+            "--capture",
+            "--",
+            &canary.to_string_lossy(),
+            &outside.to_string_lossy(),
+            "127.0.0.1:443",
+        ])
+        .output()
+        .expect("run in-place probe");
+    let run_stdout = String::from_utf8_lossy(&run_out.stdout);
+    assert!(
+        run_out.status.success(),
+        "run in-place failed:\nstdout:\n{run_stdout}\nstderr:\n{}",
+        String::from_utf8_lossy(&run_out.stderr)
+    );
+    for expected in [
+        "app_container=true, elevated=false, integrity=0x1000, admin=false",
+        "SELF_WRITE: FAIL",
+        "TEST_SCRATCH_WRITE: OK",
+        "TEST_READ_DOCS: BLOCKED",
+        "TEST_WRITE_OUTSIDE: BLOCKED",
+        "TEST_NETWORK: BLOCKED",
+        "TEST_ENV_CANARY: BLOCKED",
+    ] {
+        assert!(
+            run_stdout.contains(expected),
+            "missing '{expected}' in in-place probe output:\n{run_stdout}"
+        );
+    }
+    assert!(
+        !src_app.join("container_write_ok.txt").exists(),
+        "in-place read-only source folder must NOT be writable"
+    );
+    assert!(
+        scratch.join("scratch_write_ok.txt").is_file(),
+        "scratch folder must hold writable TEMP output"
+    );
+
+    // 5. Reset clears scratch folder without touching source asset.
+    let reset_out = Command::new(&cli)
+        .args(["reset", &id])
+        .output()
+        .expect("reset in-place");
+    assert!(reset_out.status.success());
+    assert!(!scratch.join("scratch_write_ok.txt").exists());
+    assert_eq!(
+        fs::read_to_string(&asset).expect("read asset"),
+        "IMMUTABLE_ASSET"
+    );
+
+    // 6. Delete revokes ACE from src_app while leaving src_app and asset intact.
+    let del_out = Command::new(&cli)
+        .args(["delete", &id])
+        .output()
+        .expect("delete in-place");
+    assert!(
+        del_out.status.success(),
+        "delete in-place failed: {}",
+        String::from_utf8_lossy(&del_out.stderr)
+    );
+    guard.active = false;
+
+    assert!(asset.is_file(), "source asset must survive delete");
+    assert!(!scratch.exists(), "scratch folder must be deleted");
+    let acl_after = Command::new("icacls")
+        .arg(&src_app)
+        .output()
+        .expect("icacls after delete");
+    let acl_after_txt = String::from_utf8_lossy(&acl_after.stdout);
+    assert!(
+        !acl_after_txt.contains(&container_sid),
+        "container SID {container_sid} must be revoked after delete:\n{acl_after_txt}"
+    );
+}
+
+#[test]
+fn in_place_rejects_sensitive_directories() {
+    let cli = cli_path();
+    let user_profile = std::env::var("USERPROFILE").expect("USERPROFILE");
+    let local_app_data = std::env::var("LOCALAPPDATA").expect("LOCALAPPDATA");
+    let windir = std::env::var("WINDIR").unwrap_or_else(|_| r"C:\Windows".into());
+    let safebox_dir = format!(r"{local_app_data}\SafeBox");
+
+    for dir in [r"C:\", &windir, &user_profile, &safebox_dir] {
+        let out = Command::new(&cli)
+            .args(["import", "--in-place", dir])
+            .output()
+            .expect("import --in-place sensitive dir");
+        assert!(
+            !out.status.success(),
+            "in-place import must reject sensitive directory: {dir}"
+        );
+    }
+}
