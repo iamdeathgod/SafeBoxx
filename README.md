@@ -90,7 +90,7 @@ cargo run -p safebox-gui
 2. Select the container in the list (if a folder contains multiple `.exe` files, pick the entry executable from the dropdown; optional command-line arguments can be saved per container).
 3. Use **Run**, **Stop**, **Open Folder**, and **Delete** (`Delete` prompts for confirmation).
 
-The Windows installer (`dist\SafeBox-Setup-0.4.0.exe`) installs per-user by default (no admin prompt), embeds the SafeBox icon on both executables, and offers a Desktop shortcut (checked by default).
+The Windows installer (`dist\SafeBox-Setup-0.5.0.exe`) installs per-user by default (no admin prompt), embeds the SafeBox icon on both executables, and offers a Desktop shortcut (checked by default).
 
 ### CLI
 ```powershell
