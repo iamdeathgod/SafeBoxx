@@ -32,16 +32,60 @@ jobs:
             }
           }
 
-      - name: Build Windows installer
+      - name: Sign binaries and build Windows installer
         shell: pwsh
+        env:
+          WINDOWS_CERT_PFX_BASE64: ${{ secrets.WINDOWS_CERT_PFX_BASE64 }}
+          WINDOWS_CERT_PASSWORD: ${{ secrets.WINDOWS_CERT_PASSWORD }}
+          WINDOWS_TIMESTAMP_URL: ${{ secrets.WINDOWS_TIMESTAMP_URL }}
         run: |
+          Set-StrictMode -Version Latest
+          $ErrorActionPreference = "Stop"
+
           $iscc = (Get-Command ISCC.exe -ErrorAction SilentlyContinue).Source
           if (-not $iscc) {
             $iscc = Get-ChildItem "C:\Program Files (x86)\Inno Setup*", "C:\Program Files\Inno Setup*" -Filter "ISCC.exe" -Recurse -ErrorAction SilentlyContinue | Select-Object -First 1 -ExpandProperty FullName
           }
           if (-not $iscc) { throw "ISCC.exe not found" }
-          & $iscc installer\safebox.iss
-          if ($LASTEXITCODE -ne 0) { throw "ISCC failed" }
+
+          $hasCert = -not [string]::IsNullOrWhiteSpace($env:WINDOWS_CERT_PFX_BASE64)
+          $hasPassword = -not [string]::IsNullOrEmpty($env:WINDOWS_CERT_PASSWORD)
+          if ($hasCert -ne $hasPassword) {
+            throw "Incomplete signing configuration: both WINDOWS_CERT_PFX_BASE64 and WINDOWS_CERT_PASSWORD must be set together."
+          }
+
+          if ($hasCert) {
+            $pfxPath = Join-Path $env:RUNNER_TEMP "safebox-signing.pfx"
+            $timestampUrl = if ([string]::IsNullOrWhiteSpace($env:WINDOWS_TIMESTAMP_URL)) {
+              "http://timestamp.digicert.com"
+            } else {
+              $env:WINDOWS_TIMESTAMP_URL.Trim()
+            }
+            try {
+              [IO.File]::WriteAllBytes($pfxPath, [Convert]::FromBase64String($env:WINDOWS_CERT_PFX_BASE64.Trim()))
+              & .\scripts\sign-windows.ps1 `
+                -Files @("target\release\safebox-gui.exe", "target\release\safebox-cli.exe") `
+                -PfxPath $pfxPath `
+                -TimestampUrl $timestampUrl `
+                -IsccPath $iscc `
+                -IssFile "installer\safebox.iss" `
+                -InstallerOutputDir "dist"
+            } finally {
+              if (Test-Path $pfxPath) {
+                Remove-Item -Path $pfxPath -Force -ErrorAction SilentlyContinue
+              }
+            }
+          } else {
+            Write-Host "::notice::Authenticode signing skipped (WINDOWS_CERT_PFX_BASE64 and WINDOWS_CERT_PASSWORD secrets are not configured)."
+            & $iscc installer\safebox.iss
+            if ($LASTEXITCODE -ne 0) { throw "ISCC failed" }
+            if ($env:GITHUB_STEP_SUMMARY) {
+              @(
+                "### Authenticode Code Signing",
+                "- Status: **Unsigned** (set ``WINDOWS_CERT_PFX_BASE64`` and ``WINDOWS_CERT_PASSWORD`` repository secrets to enable signing)"
+              ) | Add-Content -Path $env:GITHUB_STEP_SUMMARY -Encoding UTF8
+            }
+          }
 
       - name: Package portable zip and checksums
         shell: pwsh
