@@ -104,6 +104,12 @@ fn full_appcontainer_isolation_probe() {
     listener.set_nonblocking(true).expect("set_nonblocking");
     let port = listener.local_addr().expect("local_addr").port();
 
+    let udp_listener = std::net::UdpSocket::bind("127.0.0.1:0").expect("bind udp listener");
+    udp_listener
+        .set_nonblocking(true)
+        .expect("set_nonblocking udp");
+    let udp_port = udp_listener.local_addr().expect("udp local_addr").port();
+
     // 1. Import probe into a new container
     let import_out = Command::new(&cli)
         .args(["import", &probe.to_string_lossy()])
@@ -194,6 +200,7 @@ fn full_appcontainer_isolation_probe() {
             &outside.to_string_lossy(),
             &format!("127.0.0.1:{port}"),
             &secret_b.to_string_lossy(),
+            &format!("127.0.0.1:{udp_port}"),
         ])
         .output()
         .expect("run probe");
@@ -211,7 +218,6 @@ fn full_appcontainer_isolation_probe() {
         "TEST_READ_DOCS: BLOCKED",
         "TEST_WRITE_OUTSIDE: BLOCKED",
         "TEST_NETWORK: BLOCKED",
-        "TEST_UDP: BLOCKED",
         "TEST_ENV_CANARY: BLOCKED",
         "TEST_WRITE_DAC: BLOCKED",
         "TEST_DELETE_ROOT: BLOCKED",
@@ -223,12 +229,23 @@ fn full_appcontainer_isolation_probe() {
             "missing '{expected}' in probe output:\n{run_stdout}"
         );
     }
+    assert!(
+        run_stdout.contains("TEST_UDP: BLOCKED")
+            || run_stdout.contains("TEST_UDP: SENT_CHECK_HOST"),
+        "unexpected UDP result in probe output:\n{run_stdout}"
+    );
 
     // 4. Verify host-side effects
     match listener.accept() {
         Err(e) if e.kind() == ErrorKind::WouldBlock => {}
         Ok((_stream, peer)) => panic!("unexpected TCP connection from {peer}"),
         Err(e) => panic!("unexpected listener error: {e}"),
+    }
+    let mut udp_buf = [0u8; 64];
+    match udp_listener.recv_from(&mut udp_buf) {
+        Err(e) if e.kind() == ErrorKind::WouldBlock => {}
+        Ok((n, peer)) => panic!("unexpected UDP datagram ({n} bytes) from {peer}"),
+        Err(e) => panic!("unexpected udp listener error: {e}"),
     }
     assert!(!outside.exists(), "outside write target should not exist");
     assert_eq!(

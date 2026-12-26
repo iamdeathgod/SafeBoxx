@@ -114,11 +114,12 @@ fn main() -> ExitCode {
         return ExitCode::SUCCESS;
     }
 
-    // Usage: safebox-probe <docs_canary_file> <outside_write_target> [tcp_addr] [cross_container_file]
+    // Usage: safebox-probe <docs_canary_file> <outside_write_target> [tcp_addr] [cross_container_file] [udp_addr]
     let docs_canary = args.get(1).map(PathBuf::from);
     let outside_write = args.get(2).map(PathBuf::from);
     let tcp_addr_str = args.get(3).map(|s| s.as_str()).unwrap_or("127.0.0.1:443");
     let cross_container_file = args.get(4).map(PathBuf::from);
+    let udp_addr_str = args.get(5).map(|s| s.as_str()).unwrap_or(tcp_addr_str);
 
     let cwd = env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
 
@@ -164,22 +165,23 @@ fn main() -> ExitCode {
     }
 
     // 3. Try to open an outbound TCP connection and send a UDP datagram.
-    let parsed_addr: Result<SocketAddr, _> = tcp_addr_str.parse();
-    match parsed_addr {
-        Ok(addr) => {
-            match TcpStream::connect_timeout(&addr, Duration::from_secs(2)) {
-                Ok(_) => println!("TEST_NETWORK: FAIL (unexpectedly connected to {addr})"),
-                Err(e) => println!("TEST_NETWORK: BLOCKED ({e})"),
-            }
-            match UdpSocket::bind("127.0.0.1:0").and_then(|s| s.send_to(b"probe", addr)) {
-                Ok(n) => println!("TEST_UDP: FAIL (unexpectedly sent {n} bytes to {addr})"),
-                Err(e) => println!("TEST_UDP: BLOCKED ({e})"),
-            }
-        }
-        Err(e) => {
-            println!("TEST_NETWORK: ERROR (invalid address {tcp_addr_str}: {e})");
-            println!("TEST_UDP: ERROR (invalid address {tcp_addr_str}: {e})");
-        }
+    match tcp_addr_str.parse::<SocketAddr>() {
+        Ok(addr) => match TcpStream::connect_timeout(&addr, Duration::from_secs(2)) {
+            Ok(_) => println!("TEST_NETWORK: FAIL (unexpectedly connected to {addr})"),
+            Err(e) => println!("TEST_NETWORK: BLOCKED ({e})"),
+        },
+        Err(e) => println!("TEST_NETWORK: ERROR (invalid address {tcp_addr_str}: {e})"),
+    }
+    match udp_addr_str.parse::<SocketAddr>() {
+        // Note: on Windows, connectionless UDP send_to() can return Ok(len) even when WFP
+        // drops the datagram at the AppContainer boundary; the host listener must verify 0 packets.
+        Ok(addr) => match UdpSocket::bind("127.0.0.1:0").and_then(|s| s.send_to(b"probe", addr)) {
+            Ok(n) => println!(
+                "TEST_UDP: SENT_CHECK_HOST (sendto queued {n} bytes to {addr}; verify host received 0)"
+            ),
+            Err(e) => println!("TEST_UDP: BLOCKED ({e})"),
+        },
+        Err(e) => println!("TEST_UDP: ERROR (invalid address {udp_addr_str}: {e})"),
     }
 
     // 4. Verify host secret environment variables do not leak into the container.
