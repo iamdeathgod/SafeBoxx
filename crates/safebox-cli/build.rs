@@ -1,20 +1,35 @@
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
+fn parse_sdk_version(path: &Path) -> Option<Vec<u32>> {
+    let name = path.parent()?.parent()?.file_name()?.to_str()?;
+    let parts: Option<Vec<u32>> = name.split('.').map(|p| p.parse::<u32>().ok()).collect();
+    parts
+}
+
 fn find_rc_exe() -> Option<PathBuf> {
     let kits_bin = Path::new(r"C:\Program Files (x86)\Windows Kits\10\bin");
     if kits_bin.is_dir()
         && let Ok(entries) = std::fs::read_dir(kits_bin)
     {
-        let mut versions: Vec<PathBuf> = entries
-            .filter_map(|e| e.ok().map(|e| e.path().join("x64").join("rc.exe")))
-            .filter(|p| p.is_file())
+        let mut versions: Vec<(Vec<u32>, PathBuf)> = entries
+            .filter_map(|e| {
+                let rc = e.ok()?.path().join("x64").join("rc.exe");
+                if !rc.is_file() {
+                    return None;
+                }
+                let ver = parse_sdk_version(&rc)?;
+                Some((ver, rc))
+            })
             .collect();
-        versions.sort();
-        if let Some(latest) = versions.pop() {
+        versions.sort_by(|a, b| a.0.cmp(&b.0));
+        if let Some((_, latest)) = versions.pop() {
             return Some(latest);
         }
     }
+    println!(
+        "cargo:warning=Windows SDK rc.exe not found under Program Files; falling back to PATH"
+    );
     Some(PathBuf::from("rc.exe"))
 }
 
