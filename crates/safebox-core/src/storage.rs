@@ -657,7 +657,11 @@ fn copy_no_follow(src: &Path, dst: &Path, depth: usize, budget: &mut CopyBudget)
     }
 
     if (info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY.0) == 0 {
-        if info.nNumberOfLinks > 1 {
+        // Reject hardlinks inside imported directories so an untrusted folder cannot smuggle a
+        // hardlink to a sensitive host file into the container. Allow a top-level user-selected
+        // `.exe` (depth == 0), because toolchains like Cargo hardlink `target/<profile>/<bin>.exe`
+        // to `target/<profile>/deps/<bin>-<hash>.exe`.
+        if depth > 0 && info.nNumberOfLinks > 1 {
             return Err(SafeBoxError::InvalidPath(format!(
                 "refusing to import hardlinked file (links={}): {}",
                 info.nNumberOfLinks,
