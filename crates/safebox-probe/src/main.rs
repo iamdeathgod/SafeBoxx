@@ -41,22 +41,27 @@ fn inspect_self_token() {
 
         let mut rid: u32 = 0;
         let _ = GetTokenInformation(token, TokenIntegrityLevel, None, 0, &mut ret);
-        if ret > 0 {
-            let mut buf = vec![0u8; ret as usize];
+        if ret as usize >= std::mem::size_of::<TOKEN_MANDATORY_LABEL>() {
+            let words = (ret as usize).div_ceil(std::mem::size_of::<u64>());
+            let mut buf = vec![0u64; words];
+            let buf_bytes = (buf.len() * std::mem::size_of::<u64>()) as u32;
             if GetTokenInformation(
                 token,
                 TokenIntegrityLevel,
                 Some(buf.as_mut_ptr().cast()),
-                ret,
+                buf_bytes,
                 &mut ret,
             )
             .is_ok()
+                && ret as usize >= std::mem::size_of::<TOKEN_MANDATORY_LABEL>()
             {
                 let label = &*(buf.as_ptr() as *const TOKEN_MANDATORY_LABEL);
                 let sid = label.Label.Sid;
-                let count = *GetSidSubAuthorityCount(sid) as u32;
-                if count > 0 {
-                    rid = *GetSidSubAuthority(sid, count - 1);
+                if !sid.is_invalid() && windows::Win32::Security::IsValidSid(sid).as_bool() {
+                    let count = *GetSidSubAuthorityCount(sid) as u32;
+                    if count > 0 {
+                        rid = *GetSidSubAuthority(sid, count - 1);
+                    }
                 }
             }
         }

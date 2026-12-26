@@ -10,7 +10,8 @@ use std::time::Duration;
 use eframe::egui;
 use safebox_core::{
     ContainerMeta, LaunchOptions, RunningProcess, delete_container, find_executables, import_app,
-    launch_container, list_containers, save_meta, token::is_current_process_elevated,
+    is_reparse_point, launch_container, list_containers, save_meta, system_windows_dir,
+    token::is_current_process_elevated,
 };
 
 const ICON_RGBA_64: &[u8] = include_bytes!("../../../assets/safebox_64.rgba");
@@ -296,14 +297,43 @@ impl SafeBoxApp {
     }
 
     fn open_container_folder(&mut self, meta: &ContainerMeta) {
-        match meta.folder_path() {
-            Ok(folder) => {
-                if let Err(e) = Command::new("explorer.exe").arg(&folder).spawn() {
-                    self.error_msg = Some(format!("Failed to open folder: {e}"));
-                }
-            }
+        let folder = match meta.folder_path() {
+            Ok(f) => f,
             Err(e) => {
                 self.error_msg = Some(format!("Invalid container folder: {e}"));
+                return;
+            }
+        };
+        match is_reparse_point(&folder) {
+            Ok(true) => {
+                self.error_msg = Some(format!(
+                    "Refusing to open reparse point / symlink / junction: {}",
+                    folder.display()
+                ));
+                return;
+            }
+            Err(e) => {
+                self.error_msg = Some(format!("Failed to validate container folder: {e}"));
+                return;
+            }
+            Ok(false) => {}
+        }
+        let explorer = match system_windows_dir() {
+            Ok(win_dir) => win_dir.join("explorer.exe"),
+            Err(e) => {
+                self.error_msg = Some(format!("Failed to locate Windows directory: {e}"));
+                return;
+            }
+        };
+        match Command::new(explorer).arg(&folder).spawn() {
+            Ok(_) => {
+                self.status_msg = Some(
+                    "Opened container folder. Warning: files launched from Explorer run OUTSIDE SafeBox."
+                        .into(),
+                );
+            }
+            Err(e) => {
+                self.error_msg = Some(format!("Failed to open folder: {e}"));
             }
         }
     }

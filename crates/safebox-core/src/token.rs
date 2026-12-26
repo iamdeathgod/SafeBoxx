@@ -1,13 +1,18 @@
+use std::mem::{offset_of, size_of};
+
 use windows::Win32::Foundation::HANDLE;
 use windows::Win32::Security::{
     CheckTokenMembershipEx, CreateRestrictedToken, CreateWellKnownSid, DISABLE_MAX_PRIVILEGE,
-    DuplicateToken, GetSidSubAuthority, GetSidSubAuthorityCount, GetTokenInformation, LUA_TOKEN,
-    PSID, SECURITY_MAX_SID_SIZE, SID_AND_ATTRIBUTES, SecurityIdentification, TOKEN_ASSIGN_PRIMARY,
-    TOKEN_DUPLICATE, TOKEN_ELEVATION, TOKEN_MANDATORY_LABEL, TOKEN_QUERY, TokenElevation,
-    TokenIntegrityLevel, TokenIsAppContainer, WinBuiltinAdministratorsSid,
+    DuplicateToken, EqualSid, GetSidSubAuthority, GetSidSubAuthorityCount, GetTokenInformation,
+    IsValidSid, LUA_TOKEN, LUID_AND_ATTRIBUTES, LookupPrivilegeNameW, PSID, SE_PRIVILEGE_ENABLED,
+    SECURITY_MAX_SID_SIZE, SID_AND_ATTRIBUTES, SecurityIdentification, TOKEN_ACCESS_MASK,
+    TOKEN_APPCONTAINER_INFORMATION, TOKEN_ASSIGN_PRIMARY, TOKEN_DUPLICATE, TOKEN_ELEVATION,
+    TOKEN_GROUPS, TOKEN_INFORMATION_CLASS, TOKEN_MANDATORY_LABEL, TOKEN_PRIVILEGES, TOKEN_QUERY,
+    TokenAppContainerSid, TokenCapabilities, TokenElevation, TokenIntegrityLevel,
+    TokenIsAppContainer, TokenPrivileges, WinBuiltinAdministratorsSid,
 };
 use windows::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
-use windows::core::BOOL;
+use windows::core::{BOOL, PWSTR};
 
 use crate::appcontainer::OwnedHandle;
 use crate::error::{Result, SafeBoxError};
@@ -15,6 +20,37 @@ use crate::error::{Result, SafeBoxError};
 pub const SECURITY_MANDATORY_LOW_RID: u32 = 0x1000;
 /// `CTMF_INCLUDE_APPCONTAINER` from `securitybaseapi.h`.
 const CTMF_INCLUDE_APPCONTAINER: u32 = 0x0000_0001;
+
+const DANGEROUS_PRIVILEGES: &[&str] = &[
+    "SeAssignPrimaryTokenPrivilege",
+    "SeBackupPrivilege",
+    "SeCreateGlobalPrivilege",
+    "SeCreatePagefilePrivilege",
+    "SeCreatePermanentPrivilege",
+    "SeCreateSymbolicLinkPrivilege",
+    "SeCreateTokenPrivilege",
+    "SeDebugPrivilege",
+    "SeEnableDelegationPrivilege",
+    "SeImpersonatePrivilege",
+    "SeIncreaseBasePriorityPrivilege",
+    "SeIncreaseQuotaPrivilege",
+    "SeLoadDriverPrivilege",
+    "SeLockMemoryPrivilege",
+    "SeManageVolumePrivilege",
+    "SeProfileSingleProcessPrivilege",
+    "SeRelabelPrivilege",
+    "SeRemoteShutdownPrivilege",
+    "SeRestorePrivilege",
+    "SeSecurityPrivilege",
+    "SeShutdownPrivilege",
+    "SeSyncAgentPrivilege",
+    "SeSystemEnvironmentPrivilege",
+    "SeSystemProfilePrivilege",
+    "SeSystemtimePrivilege",
+    "SeTakeOwnershipPrivilege",
+    "SeTcbPrivilege",
+    "SeTrustedCredManAccessPrivilege",
+];
 
 #[derive(Debug, Clone)]
 pub struct TokenStatus {
@@ -24,18 +60,49 @@ pub struct TokenStatus {
     pub is_admin_member: bool,
 }
 
-/// Inspects a process token and returns its isolation properties.
-pub fn inspect_process_token(process_handle: HANDLE) -> Result<TokenStatus> {
+fn open_token(process_handle: HANDLE, access: TOKEN_ACCESS_MASK) -> Result<OwnedHandle> {
     let mut raw_token = HANDLE::default();
+    unsafe { OpenProcessToken(process_handle, access, &mut raw_token) }
+        .map_err(|e| SafeBoxError::win32("OpenProcessToken", e))?;
+    Ok(OwnedHandle::new(raw_token))
+}
+
+/// Queries variable-length token information into an 8-byte-aligned buffer (`Vec<u64>`) so
+/// casting to Win32 structs containing pointers (`PSID`, `LUID`) is always properly aligned.
+fn query_token_info_aligned(
+    token: HANDLE,
+    class: TOKEN_INFORMATION_CLASS,
+    api_label: &'static str,
+) -> Result<(Vec<u64>, usize)> {
+    let mut ret_len: u32 = 0;
+    let _ = unsafe { GetTokenInformation(token, class, None, 0, &mut ret_len) };
+    if ret_len == 0 {
+        return Err(SafeBoxError::IsolationFailed(format!(
+            "failed to query {api_label} buffer size"
+        )));
+    }
+
+    let words = (ret_len as usize).div_ceil(size_of::<u64>());
+    let mut buf = vec![0u64; words];
+    let buf_bytes = buf.len() * size_of::<u64>();
+    let mut actual_len: u32 = 0;
     unsafe {
-        OpenProcessToken(
-            process_handle,
-            TOKEN_QUERY | TOKEN_DUPLICATE,
-            &mut raw_token,
+        GetTokenInformation(
+            token,
+            class,
+            Some(buf.as_mut_ptr().cast()),
+            buf_bytes as u32,
+            &mut actual_len,
         )
     }
-    .map_err(|e| SafeBoxError::win32("OpenProcessToken", e))?;
-    let token = OwnedHandle::new(raw_token);
+    .map_err(|e| SafeBoxError::win32(api_label, e))?;
+
+    Ok((buf, (actual_len as usize).min(buf_bytes)))
+}
+
+/// Inspects a process token and returns its isolation properties.
+pub fn inspect_process_token(process_handle: HANDLE) -> Result<TokenStatus> {
+    let token = open_token(process_handle, TOKEN_QUERY | TOKEN_DUPLICATE)?;
 
     let is_app_container = query_is_app_container(token.raw())?;
     let is_elevated = query_is_elevated(token.raw())?;
@@ -52,11 +119,24 @@ pub fn inspect_process_token(process_handle: HANDLE) -> Result<TokenStatus> {
 
 /// Verifies that the target process token is strictly isolated:
 /// - AppContainer token
+/// - TokenAppContainerSid matches `expected_appcontainer_sid`
+/// - Zero AppContainer capabilities
 /// - Not elevated
 /// - Low integrity or lower (<= 0x1000)
 /// - Not an active member of BUILTIN\Administrators
-pub fn verify_isolated_token(process_handle: HANDLE) -> Result<TokenStatus> {
-    let status = inspect_process_token(process_handle)?;
+/// - No dangerous privileges enabled
+pub fn verify_isolated_token(
+    process_handle: HANDLE,
+    expected_appcontainer_sid: PSID,
+) -> Result<TokenStatus> {
+    let token = open_token(process_handle, TOKEN_QUERY | TOKEN_DUPLICATE)?;
+
+    let status = TokenStatus {
+        is_app_container: query_is_app_container(token.raw())?,
+        is_elevated: query_is_elevated(token.raw())?,
+        integrity_rid: query_integrity_rid(token.raw())?,
+        is_admin_member: query_is_admin_member(token.raw())?,
+    };
 
     if !status.is_app_container {
         return Err(SafeBoxError::IsolationFailed(format!(
@@ -80,7 +160,126 @@ pub fn verify_isolated_token(process_handle: HANDLE) -> Result<TokenStatus> {
         )));
     }
 
+    verify_app_container_sid(token.raw(), expected_appcontainer_sid)?;
+    verify_zero_capabilities(token.raw())?;
+    verify_no_dangerous_privileges(token.raw())?;
+
     Ok(status)
+}
+
+fn verify_app_container_sid(token: HANDLE, expected_sid: PSID) -> Result<()> {
+    let (buf, len) = query_token_info_aligned(
+        token,
+        TokenAppContainerSid,
+        "GetTokenInformation(TokenAppContainerSid)",
+    )?;
+    if len < size_of::<TOKEN_APPCONTAINER_INFORMATION>() {
+        return Err(SafeBoxError::IsolationFailed(
+            "TokenAppContainerSid buffer too small".into(),
+        ));
+    }
+
+    let info = unsafe { &*(buf.as_ptr() as *const TOKEN_APPCONTAINER_INFORMATION) };
+    let actual_sid = info.TokenAppContainer;
+    if actual_sid.is_invalid() || !unsafe { IsValidSid(actual_sid) }.as_bool() {
+        return Err(SafeBoxError::IsolationFailed(
+            "TokenAppContainerSid returned an invalid SID".into(),
+        ));
+    }
+    if expected_sid.is_invalid() || !unsafe { IsValidSid(expected_sid) }.as_bool() {
+        return Err(SafeBoxError::IsolationFailed(
+            "expected AppContainer SID is invalid".into(),
+        ));
+    }
+
+    unsafe { EqualSid(actual_sid, expected_sid) }.map_err(|_| {
+        SafeBoxError::IsolationFailed(
+            "target process AppContainer SID does not match container profile SID".into(),
+        )
+    })
+}
+
+fn verify_zero_capabilities(token: HANDLE) -> Result<()> {
+    let (buf, len) = query_token_info_aligned(
+        token,
+        TokenCapabilities,
+        "GetTokenInformation(TokenCapabilities)",
+    )?;
+    if len < size_of::<u32>() {
+        return Err(SafeBoxError::IsolationFailed(
+            "TokenCapabilities buffer too small".into(),
+        ));
+    }
+
+    let groups = unsafe { &*(buf.as_ptr() as *const TOKEN_GROUPS) };
+    if groups.GroupCount != 0 {
+        return Err(SafeBoxError::IsolationFailed(format!(
+            "target process token unexpectedly has {} AppContainer capability group(s)",
+            groups.GroupCount
+        )));
+    }
+    Ok(())
+}
+
+fn verify_no_dangerous_privileges(token: HANDLE) -> Result<()> {
+    let (buf, len) = query_token_info_aligned(
+        token,
+        TokenPrivileges,
+        "GetTokenInformation(TokenPrivileges)",
+    )?;
+    if len < size_of::<u32>() {
+        return Err(SafeBoxError::IsolationFailed(
+            "TokenPrivileges buffer too small".into(),
+        ));
+    }
+
+    let privs = unsafe { &*(buf.as_ptr() as *const TOKEN_PRIVILEGES) };
+    let count = privs.PrivilegeCount as usize;
+    let array_offset = offset_of!(TOKEN_PRIVILEGES, Privileges);
+    let required = count
+        .checked_mul(size_of::<LUID_AND_ATTRIBUTES>())
+        .and_then(|n| n.checked_add(array_offset))
+        .ok_or_else(|| SafeBoxError::IsolationFailed("TokenPrivileges count overflow".into()))?;
+    if required > len {
+        return Err(SafeBoxError::IsolationFailed(
+            "TokenPrivileges buffer smaller than declared PrivilegeCount".into(),
+        ));
+    }
+
+    let entries = unsafe { std::slice::from_raw_parts(privs.Privileges.as_ptr(), count) };
+    for entry in entries {
+        if (entry.Attributes.0 & SE_PRIVILEGE_ENABLED.0) == 0 {
+            continue;
+        }
+        let mut name_buf = vec![0u16; 128];
+        let mut name_len = name_buf.len() as u32;
+        if unsafe {
+            LookupPrivilegeNameW(
+                None,
+                &entry.Luid,
+                Some(PWSTR(name_buf.as_mut_ptr())),
+                &mut name_len,
+            )
+        }
+        .is_ok()
+        {
+            let name = String::from_utf16_lossy(&name_buf[..name_len as usize]);
+            if DANGEROUS_PRIVILEGES
+                .iter()
+                .any(|p| p.eq_ignore_ascii_case(&name))
+            {
+                return Err(SafeBoxError::IsolationFailed(format!(
+                    "target process token has dangerous privilege enabled: {name}"
+                )));
+            }
+        } else {
+            return Err(SafeBoxError::IsolationFailed(
+                "failed to resolve enabled privilege name in target process token".into(),
+            ));
+        }
+    }
+
+    Ok(())
 }
 
 fn query_is_app_container(token: HANDLE) -> Result<bool> {
@@ -91,7 +290,7 @@ fn query_is_app_container(token: HANDLE) -> Result<bool> {
             token,
             TokenIsAppContainer,
             Some((&mut val as *mut u32).cast()),
-            std::mem::size_of::<u32>() as u32,
+            size_of::<u32>() as u32,
             &mut ret_len,
         )
     }
@@ -107,7 +306,7 @@ fn query_is_elevated(token: HANDLE) -> Result<bool> {
             token,
             TokenElevation,
             Some((&mut elev as *mut TOKEN_ELEVATION).cast()),
-            std::mem::size_of::<TOKEN_ELEVATION>() as u32,
+            size_of::<TOKEN_ELEVATION>() as u32,
             &mut ret_len,
         )
     }
@@ -116,28 +315,24 @@ fn query_is_elevated(token: HANDLE) -> Result<bool> {
 }
 
 fn query_integrity_rid(token: HANDLE) -> Result<u32> {
-    let mut ret_len: u32 = 0;
-    let _ = unsafe { GetTokenInformation(token, TokenIntegrityLevel, None, 0, &mut ret_len) };
-    if ret_len == 0 {
+    let (buf, len) = query_token_info_aligned(
+        token,
+        TokenIntegrityLevel,
+        "GetTokenInformation(TokenIntegrityLevel)",
+    )?;
+    if len < size_of::<TOKEN_MANDATORY_LABEL>() {
         return Err(SafeBoxError::IsolationFailed(
-            "failed to query TokenIntegrityLevel buffer size".into(),
+            "TokenIntegrityLevel buffer too small".into(),
         ));
     }
 
-    let mut buf = vec![0u8; ret_len as usize];
-    unsafe {
-        GetTokenInformation(
-            token,
-            TokenIntegrityLevel,
-            Some(buf.as_mut_ptr().cast()),
-            ret_len,
-            &mut ret_len,
-        )
-    }
-    .map_err(|e| SafeBoxError::win32("GetTokenInformation(TokenIntegrityLevel)", e))?;
-
     let label = unsafe { &*(buf.as_ptr() as *const TOKEN_MANDATORY_LABEL) };
     let sid = label.Label.Sid;
+    if sid.is_invalid() || !unsafe { IsValidSid(sid) }.as_bool() {
+        return Err(SafeBoxError::IsolationFailed(
+            "integrity SID is invalid".into(),
+        ));
+    }
     let count = unsafe { *GetSidSubAuthorityCount(sid) } as u32;
     if count == 0 {
         return Err(SafeBoxError::IsolationFailed(
@@ -155,13 +350,13 @@ fn query_is_admin_member(token: HANDLE) -> Result<bool> {
         .map_err(|e| SafeBoxError::win32("DuplicateToken(SecurityIdentification)", e))?;
     let imp_token = OwnedHandle::new(raw_imp);
 
-    let mut sid_buf = vec![0u8; SECURITY_MAX_SID_SIZE as usize];
-    let mut sid_size = sid_buf.len() as u32;
+    let mut sid_buf = vec![0u64; (SECURITY_MAX_SID_SIZE as usize).div_ceil(size_of::<u64>())];
+    let mut sid_size = (sid_buf.len() * size_of::<u64>()) as u32;
     unsafe {
         CreateWellKnownSid(
             WinBuiltinAdministratorsSid,
             None,
-            Some(windows::Win32::Security::PSID(sid_buf.as_mut_ptr().cast())),
+            Some(PSID(sid_buf.as_mut_ptr().cast())),
             &mut sid_size,
         )
     }
@@ -190,19 +385,14 @@ pub fn is_current_process_elevated() -> Result<bool> {
 /// Derives a non-admin, non-elevated LUA restricted primary token from the current process token.
 /// Used when SafeBox itself is launched elevated so the target process NEVER runs as administrator.
 pub fn create_non_admin_token() -> Result<OwnedHandle> {
-    let mut raw_self = HANDLE::default();
-    unsafe {
-        OpenProcessToken(
-            GetCurrentProcess(),
-            TOKEN_DUPLICATE | TOKEN_QUERY | TOKEN_ASSIGN_PRIMARY,
-            &mut raw_self,
-        )
-    }
-    .map_err(|e| SafeBoxError::win32("OpenProcessToken(self)", e))?;
-    let self_token = OwnedHandle::new(raw_self);
+    let self_token = open_token(
+        unsafe { GetCurrentProcess() },
+        TOKEN_DUPLICATE | TOKEN_QUERY | TOKEN_ASSIGN_PRIMARY,
+    )?;
 
-    let mut admins_sid_buf = vec![0u8; SECURITY_MAX_SID_SIZE as usize];
-    let mut sid_size = admins_sid_buf.len() as u32;
+    let mut admins_sid_buf =
+        vec![0u64; (SECURITY_MAX_SID_SIZE as usize).div_ceil(size_of::<u64>())];
+    let mut sid_size = (admins_sid_buf.len() * size_of::<u64>()) as u32;
     unsafe {
         CreateWellKnownSid(
             WinBuiltinAdministratorsSid,

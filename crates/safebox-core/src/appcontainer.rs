@@ -1,11 +1,17 @@
 use std::ffi::OsStr;
-use std::os::windows::ffi::OsStrExt;
-use windows::Win32::Foundation::{CloseHandle, ERROR_ALREADY_EXISTS, HANDLE};
+use std::mem::ManuallyDrop;
+use std::os::windows::ffi::{OsStrExt, OsStringExt};
+use std::path::PathBuf;
+use windows::Win32::Foundation::{CloseHandle, ERROR_ALREADY_EXISTS, HANDLE, HLOCAL, LocalFree};
+use windows::Win32::Security::Authorization::ConvertSidToStringSidW;
 use windows::Win32::Security::Isolation::{
-    CreateAppContainerProfile, DeleteAppContainerProfile, DeriveAppContainerSidFromAppContainerName,
+    CreateAppContainerProfile, DeleteAppContainerProfile,
+    DeriveAppContainerSidFromAppContainerName, GetAppContainerFolderPath,
 };
 use windows::Win32::Security::{FreeSid, PSID};
-use windows::core::PCWSTR;
+use windows::Win32::System::Com::CoTaskMemFree;
+use windows::Win32::System::SystemInformation::GetSystemWindowsDirectoryW;
+use windows::core::{PCWSTR, PWSTR};
 
 use crate::error::{Result, SafeBoxError};
 
@@ -13,8 +19,47 @@ pub fn to_wide_null(s: impl AsRef<OsStr>) -> Vec<u16> {
     s.as_ref().encode_wide().chain(std::iter::once(0)).collect()
 }
 
+/// Converts a string/path to a null-terminated UTF-16 buffer, rejecting embedded NUL characters
+/// that would otherwise silently truncate values passed to Win32 APIs.
+pub fn try_to_wide_null(s: impl AsRef<OsStr>) -> Result<Vec<u16>> {
+    let wide: Vec<u16> = s.as_ref().encode_wide().collect();
+    if wide.contains(&0) {
+        return Err(SafeBoxError::InvalidPath(
+            "value contains an embedded NUL character".into(),
+        ));
+    }
+    let mut out = Vec::with_capacity(wide.len() + 1);
+    out.extend_from_slice(&wide);
+    out.push(0);
+    Ok(out)
+}
+
+/// Resolves the OS Windows directory via `GetSystemWindowsDirectoryW` (never trusting `PATH` or
+/// caller-modifiable environment variables).
+pub fn system_windows_dir() -> Result<PathBuf> {
+    let mut buf = vec![0u16; 260];
+    let len = unsafe { GetSystemWindowsDirectoryW(Some(&mut buf)) } as usize;
+    if len == 0 {
+        return Err(SafeBoxError::win32(
+            "GetSystemWindowsDirectoryW",
+            windows::core::Error::from_thread(),
+        ));
+    }
+    if len >= buf.len() {
+        buf.resize(len + 1, 0);
+        let len2 = unsafe { GetSystemWindowsDirectoryW(Some(&mut buf)) } as usize;
+        if len2 == 0 || len2 >= buf.len() {
+            return Err(SafeBoxError::IsolationFailed(
+                "GetSystemWindowsDirectoryW returned unexpected buffer length".into(),
+            ));
+        }
+        return Ok(PathBuf::from(std::ffi::OsString::from_wide(&buf[..len2])));
+    }
+    Ok(PathBuf::from(std::ffi::OsString::from_wide(&buf[..len])))
+}
+
 /// RAII wrapper for a Windows HANDLE closed via CloseHandle.
-pub struct OwnedHandle(pub HANDLE);
+pub struct OwnedHandle(HANDLE);
 
 unsafe impl Send for OwnedHandle {}
 unsafe impl Sync for OwnedHandle {}
@@ -26,6 +71,12 @@ impl OwnedHandle {
 
     pub fn raw(&self) -> HANDLE {
         self.0
+    }
+
+    /// Consumes the wrapper and returns the raw handle without closing it.
+    pub fn into_raw(self) -> HANDLE {
+        let this = ManuallyDrop::new(self);
+        this.0
     }
 }
 
@@ -66,8 +117,8 @@ impl Drop for AppContainerSid {
 /// Creates a new AppContainer profile with zero capabilities.
 /// If the profile already exists, derives its SID instead.
 pub fn create_or_open_profile(profile_name: &str, display_name: &str) -> Result<AppContainerSid> {
-    let name_w = to_wide_null(profile_name);
-    let display_w = to_wide_null(display_name);
+    let name_w = try_to_wide_null(profile_name)?;
+    let display_w = try_to_wide_null(display_name)?;
     let desc_w = to_wide_null("SafeBox isolated application container");
 
     let hr = unsafe {
@@ -101,7 +152,7 @@ pub fn create_or_open_profile(profile_name: &str, display_name: &str) -> Result<
 
 /// Derives the AppContainer SID from its profile name.
 pub fn derive_sid(profile_name: &str) -> Result<AppContainerSid> {
-    let name_w = to_wide_null(profile_name);
+    let name_w = try_to_wide_null(profile_name)?;
     let sid = unsafe { DeriveAppContainerSidFromAppContainerName(PCWSTR(name_w.as_ptr())) }
         .map_err(|e| SafeBoxError::win32("DeriveAppContainerSidFromAppContainerName", e))?;
 
@@ -116,8 +167,51 @@ pub fn derive_sid(profile_name: &str) -> Result<AppContainerSid> {
 
 /// Deletes an AppContainer profile. Call only after closing handles and stopping processes.
 pub fn delete_profile(profile_name: &str) -> Result<()> {
-    let name_w = to_wide_null(profile_name);
+    let name_w = try_to_wide_null(profile_name)?;
     unsafe { DeleteAppContainerProfile(PCWSTR(name_w.as_ptr())) }
         .map_err(|e| SafeBoxError::win32("DeleteAppContainerProfile", e))?;
     Ok(())
+}
+
+struct LocalFreeGuard(HLOCAL);
+impl Drop for LocalFreeGuard {
+    fn drop(&mut self) {
+        if !self.0.is_invalid() {
+            unsafe {
+                let _ = LocalFree(Some(self.0));
+            }
+        }
+    }
+}
+
+struct CoTaskMemGuard(*mut core::ffi::c_void);
+impl Drop for CoTaskMemGuard {
+    fn drop(&mut self) {
+        if !self.0.is_null() {
+            unsafe {
+                CoTaskMemFree(Some(self.0));
+            }
+        }
+    }
+}
+
+/// Resolves the AppContainer's dedicated local app data folder via `GetAppContainerFolderPath`
+/// (required in custom `lpEnvironment` blocks so `CreateProcess*` succeeds instead of failing
+/// with `ERROR_ENVVAR_NOT_FOUND` / 203).
+pub fn appcontainer_local_appdata_path(sid: PSID) -> Result<PathBuf> {
+    let mut sid_str = PWSTR::null();
+    unsafe { ConvertSidToStringSidW(sid, &mut sid_str) }
+        .map_err(|e| SafeBoxError::win32("ConvertSidToStringSidW", e))?;
+    let _sid_guard = LocalFreeGuard(HLOCAL(sid_str.0.cast()));
+
+    let folder_ptr = unsafe { GetAppContainerFolderPath(PCWSTR(sid_str.0)) }
+        .map_err(|e| SafeBoxError::win32("GetAppContainerFolderPath", e))?;
+    let _folder_guard = CoTaskMemGuard(folder_ptr.0.cast());
+
+    let mut len = 0usize;
+    while unsafe { *folder_ptr.0.add(len) } != 0 {
+        len += 1;
+    }
+    let slice = unsafe { std::slice::from_raw_parts(folder_ptr.0, len) };
+    Ok(PathBuf::from(std::ffi::OsString::from_wide(slice)))
 }
