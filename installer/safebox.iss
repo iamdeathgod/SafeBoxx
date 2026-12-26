@@ -34,6 +34,12 @@ Name: "english"; MessagesFile: "compiler:Default.isl"
 
 [Tasks]
 Name: "desktopicon"; Description: "{cm:CreateDesktopIcon}"; GroupDescription: "{cm:AdditionalIcons}"
+Name: "contextmenu"; Description: "Add 'Run in SafeBox' to .exe right-click menu (per-user, ephemeral)"; GroupDescription: "{cm:AdditionalIcons}"; Flags: unchecked
+
+[Registry]
+Root: HKCU; Subkey: "Software\Classes\exefile\shell\RunInSafeBox"; ValueType: string; ValueData: "Run in SafeBox (Ephemeral)"; Flags: uninsdeletekey; Tasks: contextmenu
+Root: HKCU; Subkey: "Software\Classes\exefile\shell\RunInSafeBox"; ValueType: string; ValueName: "Icon"; ValueData: "{app}\{#MyAppExeName},0"; Tasks: contextmenu
+Root: HKCU; Subkey: "Software\Classes\exefile\shell\RunInSafeBox\command"; ValueType: string; ValueData: """{app}\safebox-cli.exe"" run-once ""%1"""; Tasks: contextmenu
 
 [Files]
 Source: "..\target\release\safebox-gui.exe"; DestDir: "{app}"; Flags: ignoreversion

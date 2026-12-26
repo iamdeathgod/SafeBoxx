@@ -4,9 +4,11 @@ use std::time::Duration;
 
 use clap::{Args, Parser, Subcommand};
 use safebox_core::{
-    ContainerMeta, ContainerPolicy, LaunchOptions, delete_container, import_app, launch_container,
-    list_containers_with_warnings, load_meta, sanitize_display_text, sanitize_terminal_output,
-    save_meta, token::is_current_process_elevated, validate_policy,
+    ContainerMeta, ContainerPolicy, LaunchOptions, delete_container, dir_stats,
+    export_container_file, format_bytes, import_app, import_extra_file, inspect_executable,
+    launch_container, list_containers_with_warnings, load_meta, prune_orphans, record_run_result,
+    reset_container, sanitize_display_text, sanitize_terminal_output, save_meta,
+    token::is_current_process_elevated, validate_policy,
 };
 
 const DEFAULT_MAX_OUTPUT_BYTES: usize = 1024 * 1024;
@@ -76,7 +78,19 @@ enum Commands {
         policy: PolicyFlags,
     },
     /// List all containers
-    List,
+    List {
+        /// Emit machine-readable JSON output
+        #[arg(long)]
+        json: bool,
+    },
+    /// Show detailed container metadata, policy, disk usage, and static PE inspection
+    Info {
+        /// Container ID
+        id: String,
+        /// Emit machine-readable JSON output
+        #[arg(long)]
+        json: bool,
+    },
     /// Run a container inside its AppContainer and Job Object
     Run {
         /// Container ID (from `import` or `list`)
@@ -109,6 +123,33 @@ enum Commands {
         /// Extra arguments passed to the target executable
         #[arg(last = true)]
         args: Vec<String>,
+    },
+    /// Reset a container's folder back to a clean copy of its original source path
+    Reset {
+        /// Container ID
+        id: String,
+    },
+    /// Safely copy an extra file into an existing container folder
+    AddFile {
+        /// Container ID
+        id: String,
+        /// Host file path to copy into the container
+        source: PathBuf,
+    },
+    /// Safely export a single file out of a container folder (rejects traversal/reparse points)
+    ExportFile {
+        /// Container ID
+        id: String,
+        /// Relative file path inside the container
+        rel_path: String,
+        /// Destination file path on the host (must not already exist)
+        dest: PathBuf,
+    },
+    /// Remove orphaned container folders and stale unlocked lock files
+    Prune {
+        /// Emit machine-readable JSON output
+        #[arg(long)]
+        json: bool,
     },
     /// Delete a container's AppContainer profile and folder (never follows links/junctions)
     Delete {
@@ -143,7 +184,8 @@ fn main() -> ExitCode {
             entry,
             policy,
         } => cmd_import(path, entry, policy),
-        Commands::List => cmd_list(),
+        Commands::List { json } => cmd_list(json),
+        Commands::Info { id, json } => cmd_info(&id, json),
         Commands::Run {
             id,
             capture,
@@ -158,6 +200,10 @@ fn main() -> ExitCode {
             policy,
             args,
         } => cmd_run_once(path, entry, capture, timeout, policy, args),
+        Commands::Reset { id } => cmd_reset(&id),
+        Commands::AddFile { id, source } => cmd_add_file(&id, source),
+        Commands::ExportFile { id, rel_path, dest } => cmd_export_file(&id, &rel_path, dest),
+        Commands::Prune { json } => cmd_prune(json),
         Commands::Delete { id } => cmd_delete(&id),
     };
 
@@ -197,10 +243,15 @@ fn cmd_import(
     Ok(())
 }
 
-fn cmd_list() -> safebox_core::Result<()> {
+fn cmd_list(json: bool) -> safebox_core::Result<()> {
     let (items, warnings) = list_containers_with_warnings()?;
     for warning in warnings {
         eprintln!("WARNING: {}", sanitize_terminal_output(&warning));
+    }
+    if json {
+        let out = serde_json::to_string_pretty(&items)?;
+        println!("{out}");
+        return Ok(());
     }
     if items.is_empty() {
         println!("No containers.");
@@ -229,12 +280,76 @@ fn cmd_list() -> safebox_core::Result<()> {
     Ok(())
 }
 
+fn cmd_info(id: &str, json: bool) -> safebox_core::Result<()> {
+    let meta = load_meta(id)?;
+    let folder = meta.folder_path()?;
+    let exe_path = meta.exe_path()?;
+    let (total_bytes, file_count) = dir_stats(&folder);
+    let inspection = inspect_executable(&exe_path).ok();
+
+    if json {
+        let val = serde_json::json!({
+            "meta": meta,
+            "folder": folder.display().to_string(),
+            "container_bytes": total_bytes,
+            "file_count": file_count,
+            "executable": inspection,
+        });
+        println!("{}", serde_json::to_string_pretty(&val)?);
+        return Ok(());
+    }
+
+    println!("Container: {}", sanitize_display_text(&meta.name, 128));
+    println!("  id:          {}", meta.id);
+    println!("  profile:     {}", meta.profile_name);
+    println!("  folder:      {}", folder.display());
+    println!(
+        "  entry:       {}",
+        sanitize_display_text(&meta.entry_exe, 260)
+    );
+    println!("  source:      {}", meta.source_path);
+    println!(
+        "  disk usage:  {} ({file_count} files)",
+        format_bytes(total_bytes)
+    );
+    println!(
+        "  policy:      internet={}, clipboard={}, max_ram_mb={:?}, max_procs={:?}, timeout_secs={:?}",
+        meta.policy.allow_internet,
+        meta.policy.allow_clipboard,
+        meta.policy.max_memory_mb,
+        meta.policy.max_processes,
+        meta.policy.timeout_secs
+    );
+    if let (Some(ts), Some(code)) = (meta.last_run_unix, meta.last_exit_code) {
+        println!("  last run:    unix={ts}, exit_code={code}");
+    }
+    if !meta.notes.is_empty() {
+        println!("  notes:       {}", sanitize_display_text(&meta.notes, 256));
+    }
+    if let Some(exe) = inspection {
+        println!("Executable Inspection:");
+        println!("  size:        {}", format_bytes(exe.size_bytes));
+        println!("  sha256:      {}", exe.sha256);
+        println!("  arch:        {}", exe.pe_arch);
+        println!("  subsystem:   {}", exe.pe_subsystem);
+        println!(
+            "  signature:   {}",
+            if exe.has_embedded_signature {
+                "embedded signature directory present (not verified)"
+            } else {
+                "unsigned (no embedded signature)"
+            }
+        );
+    }
+    Ok(())
+}
+
 fn run_meta(
     meta: &ContainerMeta,
     capture: bool,
     timeout_override: Option<u64>,
     args: Vec<String>,
-) -> safebox_core::Result<()> {
+) -> safebox_core::Result<u32> {
     if is_current_process_elevated().unwrap_or(false) {
         eprintln!(
             "WARNING: SafeBox is running elevated. Target programs are forced into a non-admin, non-elevated Low-integrity AppContainer, but running as a standard user is recommended."
@@ -290,7 +405,7 @@ fn run_meta(
     println!("Exited with code {code}");
     // Dropping `running` closes the Job Object handle (KILL_ON_JOB_CLOSE) and releases ContainerLock.
     drop(running);
-    Ok(())
+    Ok(code)
 }
 
 fn cmd_run(
@@ -299,8 +414,10 @@ fn cmd_run(
     timeout_override: Option<u64>,
     args: Vec<String>,
 ) -> safebox_core::Result<()> {
-    let meta = load_meta(id)?;
-    run_meta(&meta, capture, timeout_override, args)
+    let mut meta = load_meta(id)?;
+    let code = run_meta(&meta, capture, timeout_override, args)?;
+    let _ = record_run_result(&mut meta, code);
+    Ok(())
 }
 
 fn cmd_run_once(
@@ -321,7 +438,46 @@ fn cmd_run_once(
         save_meta(&meta)?;
     }
     println!("Running ephemeral container {}", meta.id);
-    run_meta(&meta, capture, timeout_override, args)
+    let _ = run_meta(&meta, capture, timeout_override, args)?;
+    Ok(())
+}
+
+fn cmd_reset(id: &str) -> safebox_core::Result<()> {
+    let meta = reset_container(id)?;
+    println!(
+        "Reset container {} from {}",
+        meta.id,
+        sanitize_display_text(&meta.source_path, 260)
+    );
+    Ok(())
+}
+
+fn cmd_add_file(id: &str, source: PathBuf) -> safebox_core::Result<()> {
+    let dst = import_extra_file(id, &source)?;
+    println!("Added file: {}", dst.display());
+    Ok(())
+}
+
+fn cmd_export_file(id: &str, rel_path: &str, dest: PathBuf) -> safebox_core::Result<()> {
+    export_container_file(id, rel_path, &dest)?;
+    println!("Exported '{rel_path}' to {}", dest.display());
+    Ok(())
+}
+
+fn cmd_prune(json: bool) -> safebox_core::Result<()> {
+    let report = prune_orphans()?;
+    if json {
+        println!("{}", serde_json::to_string_pretty(&report)?);
+        return Ok(());
+    }
+    println!(
+        "Pruned {} folder(s), {} profile(s), {} stale lock(s) (skipped {} active).",
+        report.removed_folders.len(),
+        report.removed_profiles.len(),
+        report.removed_locks.len(),
+        report.skipped_active.len()
+    );
+    Ok(())
 }
 
 fn cmd_delete(id: &str) -> safebox_core::Result<()> {

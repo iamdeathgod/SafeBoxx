@@ -2415,6 +2415,7 @@ version = "0.4.0"
 dependencies = [
  "clap",
  "safebox-core",
+ "serde_json",
  "uuid",
 ]
 

@@ -75,6 +75,15 @@ pub struct ContainerMeta {
     /// Optional per-container sandbox policy overrides.
     #[serde(default)]
     pub policy: ContainerPolicy,
+    /// Optional user notes for this container.
+    #[serde(default)]
+    pub notes: String,
+    /// Unix timestamp (seconds) of the last completed run.
+    #[serde(default)]
+    pub last_run_unix: Option<u64>,
+    /// Exit code of the last completed run.
+    #[serde(default)]
+    pub last_exit_code: Option<u32>,
 }
 
 impl ContainerMeta {
@@ -260,6 +269,7 @@ pub fn validate_meta(meta: &ContainerMeta, expected_id: Option<&str>) -> Result<
     }
     if meta.name.contains('\0')
         || meta.args.contains('\0')
+        || meta.notes.contains('\0')
         || meta.entry_exe.contains('\0')
         || meta.profile_name.contains('\0')
     {
@@ -971,6 +981,9 @@ pub fn import_app(source: &Path, preferred_entry: Option<&str>) -> Result<Contai
             source_path: source.display().to_string(),
             args: String::new(),
             policy: ContainerPolicy::default(),
+            notes: String::new(),
+            last_run_unix: None,
+            last_exit_code: None,
         };
 
         save_meta(&meta)?;
@@ -1105,6 +1118,226 @@ pub fn delete_container(id: &str) -> Result<()> {
     Ok(())
 }
 
+/// Records the timestamp and exit code of a completed run and persists metadata atomically.
+pub fn record_run_result(meta: &mut ContainerMeta, exit_code: u32) -> Result<()> {
+    let secs = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs();
+    meta.last_run_unix = Some(secs);
+    meta.last_exit_code = Some(exit_code);
+    save_meta(meta)
+}
+
+/// Safely copies a single extra file into an existing container folder without following
+/// reparse points or hardlinks inside directories.
+pub fn import_extra_file(id: &str, source_file: &Path) -> Result<PathBuf> {
+    let _lock = ContainerLock::acquire(id)?;
+    let meta = load_meta(id)?;
+    if !source_file.is_file() {
+        return Err(SafeBoxError::InvalidPath(format!(
+            "source file does not exist: {}",
+            source_file.display()
+        )));
+    }
+    if is_reparse_point(source_file)? {
+        return Err(SafeBoxError::ReparsePointRejected(
+            source_file.display().to_string(),
+        ));
+    }
+    let sb_root = safebox_root()?;
+    if is_same_or_ancestor(source_file, &sb_root) {
+        return Err(SafeBoxError::InvalidPath(format!(
+            "refusing to import file from SafeBox data directory: {}",
+            source_file.display()
+        )));
+    }
+    let file_name = source_file
+        .file_name()
+        .ok_or_else(|| SafeBoxError::InvalidPath("source has no file name".into()))?;
+    validate_relative_safe_path(Path::new(file_name))?;
+
+    let container_dir = meta.folder_path()?;
+    ensure_ancestors_no_reparse_points(&container_dir)?;
+    let dst = container_dir.join(file_name);
+    if dst.exists() || is_reparse_point(&dst).unwrap_or(false) {
+        remove_no_follow(&dst)?;
+    }
+
+    let mut budget = CopyBudget::new();
+    copy_no_follow(source_file, &dst, 0, &mut budget)?;
+    Ok(dst)
+}
+
+/// Safely exports a single file out of a container folder, rejecting path traversal, reparse
+/// points, and NTFS alternate data streams.
+pub fn export_container_file(id: &str, rel_path: &str, dest_file: &Path) -> Result<()> {
+    let _lock = ContainerLock::acquire(id)?;
+    let meta = load_meta(id)?;
+    validate_relative_safe_path(Path::new(rel_path))?;
+
+    let container_dir = meta.folder_path()?;
+    let src = container_dir.join(rel_path);
+    ensure_no_reparse_points(&container_dir, &src)?;
+    if !src.is_file() {
+        return Err(SafeBoxError::InvalidPath(format!(
+            "file not found in container: {rel_path}"
+        )));
+    }
+    let sb_root = safebox_root()?;
+    if is_same_or_ancestor(dest_file, &sb_root) {
+        return Err(SafeBoxError::InvalidPath(format!(
+            "refusing to export directly into SafeBox data directory: {}",
+            dest_file.display()
+        )));
+    }
+    if dest_file.exists() || is_reparse_point(dest_file).unwrap_or(false) {
+        return Err(SafeBoxError::InvalidPath(format!(
+            "destination already exists: {}",
+            dest_file.display()
+        )));
+    }
+    if let Some(parent) = dest_file.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        ensure_ancestors_no_reparse_points(parent)?;
+    }
+
+    let mut budget = CopyBudget::new();
+    // Copy strictly via handle-based streaming (strips ADS, never follows symlinks).
+    copy_no_follow(&src, dest_file, 1, &mut budget)?;
+    Ok(())
+}
+
+/// Resets a container's folder back to a clean copy of its original `source_path`, preserving its
+/// ID, AppContainer profile, args, notes, and policy.
+pub fn reset_container(id: &str) -> Result<ContainerMeta> {
+    let _lock = ContainerLock::acquire(id)?;
+    let meta = load_meta(id)?;
+    let source = PathBuf::from(&meta.source_path);
+    if !source.exists() {
+        return Err(SafeBoxError::InvalidPath(format!(
+            "original source path no longer exists: {}",
+            source.display()
+        )));
+    }
+    if is_reparse_point(&source)? {
+        return Err(SafeBoxError::ReparsePointRejected(
+            source.display().to_string(),
+        ));
+    }
+    let sb_root = safebox_root()?;
+    if is_same_or_ancestor(&source, &sb_root) {
+        return Err(SafeBoxError::InvalidPath(format!(
+            "refusing to reset from SafeBox data directory: {}",
+            source.display()
+        )));
+    }
+
+    let root = containers_root()?;
+    ensure_ancestors_no_reparse_points(&root)?;
+    let container_dir = meta.folder_path()?;
+    verify_direct_child_of(&root, &container_dir)?;
+
+    if container_dir.exists() || is_reparse_point(&container_dir).unwrap_or(false) {
+        remove_no_follow(&container_dir)?;
+    }
+    fs::create_dir(&container_dir)?;
+
+    let sid = crate::appcontainer::derive_sid(&meta.profile_name)?;
+    grant_container_folder_access(&container_dir, sid.as_psid())?;
+
+    let mut budget = CopyBudget::new();
+    if source.is_file() {
+        let file_name = source
+            .file_name()
+            .ok_or_else(|| SafeBoxError::InvalidPath("source has no file name".into()))?;
+        validate_relative_safe_path(Path::new(file_name))?;
+        copy_no_follow(&source, &container_dir.join(file_name), 0, &mut budget)?;
+    } else {
+        copy_no_follow(&source, &container_dir, 0, &mut budget)?;
+    }
+    Ok(meta)
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct PruneReport {
+    pub removed_folders: Vec<String>,
+    pub removed_profiles: Vec<String>,
+    pub removed_locks: Vec<String>,
+    pub skipped_active: Vec<String>,
+}
+
+/// Removes orphaned container folders and stale unlocked lock files left behind after crashes.
+/// Never touches containers that have valid metadata or an active `ContainerLock`.
+pub fn prune_orphans() -> Result<PruneReport> {
+    let mut report = PruneReport::default();
+    let c_root = containers_root()?;
+    let m_root = meta_root()?;
+    let l_root = locks_root()?;
+
+    if c_root.is_dir() {
+        ensure_ancestors_no_reparse_points(&c_root)?;
+        for entry in fs::read_dir(&c_root)? {
+            let entry = entry?;
+            let path = entry.path();
+            let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+                continue;
+            };
+            if !is_safe_id(name) {
+                continue;
+            }
+            if m_root.join(format!("{name}.json")).is_file() {
+                continue;
+            }
+            let Ok(lock) = ContainerLock::acquire(name) else {
+                report.skipped_active.push(name.to_string());
+                continue;
+            };
+            verify_direct_child_of(&c_root, &path)?;
+            remove_no_follow(&path)?;
+            report.removed_folders.push(name.to_string());
+
+            let profile = expected_profile_name(name);
+            if delete_profile(&profile).is_ok() {
+                report.removed_profiles.push(profile);
+            }
+            let lock_path = lock.path().to_path_buf();
+            drop(lock);
+            let _ = fs::remove_file(lock_path);
+        }
+    }
+
+    if l_root.is_dir() {
+        ensure_ancestors_no_reparse_points(&l_root)?;
+        for entry in fs::read_dir(&l_root)? {
+            let entry = entry?;
+            let path = entry.path();
+            if path.extension().and_then(|e| e.to_str()) != Some("lock") {
+                continue;
+            }
+            let Some(id) = path.file_stem().and_then(|s| s.to_str()) else {
+                continue;
+            };
+            if !is_safe_id(id) {
+                continue;
+            }
+            if m_root.join(format!("{id}.json")).is_file() {
+                continue;
+            }
+            if let Ok(lock) = ContainerLock::acquire(id) {
+                let lock_path = lock.path().to_path_buf();
+                drop(lock);
+                if fs::remove_file(&lock_path).is_ok() {
+                    report.removed_locks.push(id.to_string());
+                }
+            }
+        }
+    }
+
+    Ok(report)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1150,6 +1383,9 @@ mod tests {
             source_path: r"C:\Temp\app.exe".to_string(),
             args: String::new(),
             policy: ContainerPolicy::default(),
+            notes: String::new(),
+            last_run_unix: None,
+            last_exit_code: None,
         };
         assert!(validate_meta(&valid, Some(id)).is_ok());
 

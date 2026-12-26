@@ -9,11 +9,14 @@ use std::time::Duration;
 
 use eframe::egui;
 use safebox_core::{
-    ContainerMeta, LaunchOptions, MAX_MEMORY_LIMIT_MB, MAX_PROCESS_LIMIT, MAX_TIMEOUT_SECS,
-    MIN_MEMORY_LIMIT_MB, MIN_PROCESS_LIMIT, MIN_TIMEOUT_SECS, RunningProcess, delete_container,
-    find_executables, import_app, is_reparse_point, launch_container,
-    list_containers_with_warnings, sanitize_display_text, sanitize_terminal_output, save_meta,
-    system_windows_dir, token::is_current_process_elevated, validate_policy,
+    ActivityDiff, ContainerMeta, DirectorySnapshot, ExeInspection, LaunchOptions,
+    MAX_MEMORY_LIMIT_MB, MAX_PROCESS_LIMIT, MAX_TIMEOUT_SECS, MIN_MEMORY_LIMIT_MB,
+    MIN_PROCESS_LIMIT, MIN_TIMEOUT_SECS, RunningProcess, delete_container, diff_snapshots,
+    dir_stats, export_container_file, find_executables, format_bytes, import_app,
+    import_extra_file, inspect_executable, is_reparse_point, launch_container,
+    list_containers_with_warnings, record_run_result, reset_container, sanitize_display_text,
+    sanitize_terminal_output, save_meta, snapshot_directory, system_windows_dir,
+    token::is_current_process_elevated, validate_policy,
 };
 
 const ICON_RGBA_64: &[u8] = include_bytes!("../../../assets/safebox_64.rgba");
@@ -28,6 +31,11 @@ enum WorkerResult {
         name: String,
         id: String,
         result: safebox_core::Result<()>,
+    },
+    Reset {
+        name: String,
+        id: String,
+        result: safebox_core::Result<ContainerMeta>,
     },
 }
 
@@ -89,9 +97,15 @@ fn split_args(input: &str) -> Vec<String> {
 struct SafeBoxApp {
     containers: Vec<ContainerMeta>,
     selected_id: Option<String>,
+    search_query: String,
+    dark_mode: bool,
     running: HashMap<String, RunningProcess>,
     last_token_info: HashMap<String, String>,
     exe_choices: HashMap<String, Vec<String>>,
+    disk_usage: HashMap<String, (u64, usize)>,
+    exe_inspections: HashMap<String, ExeInspection>,
+    pre_run_snapshots: HashMap<String, DirectorySnapshot>,
+    activity_diffs: HashMap<String, ActivityDiff>,
     output_logs: HashMap<String, String>,
     output_truncated: HashSet<String>,
     ephemeral_ids: HashSet<String>,
@@ -100,6 +114,7 @@ struct SafeBoxApp {
     policy_procs_input: HashMap<String, String>,
     policy_timeout_input: HashMap<String, String>,
     pending_delete: Option<ContainerMeta>,
+    pending_reset: Option<ContainerMeta>,
     busy_label: Option<String>,
     worker_rx: Option<Receiver<WorkerResult>>,
     status_msg: Option<String>,
@@ -113,9 +128,15 @@ impl SafeBoxApp {
         let mut app = Self {
             containers: Vec::new(),
             selected_id: None,
+            search_query: String::new(),
+            dark_mode: true,
             running: HashMap::new(),
             last_token_info: HashMap::new(),
             exe_choices: HashMap::new(),
+            disk_usage: HashMap::new(),
+            exe_inspections: HashMap::new(),
+            pre_run_snapshots: HashMap::new(),
+            activity_diffs: HashMap::new(),
             output_logs: HashMap::new(),
             output_truncated: HashSet::new(),
             ephemeral_ids: HashSet::new(),
@@ -124,6 +145,7 @@ impl SafeBoxApp {
             policy_procs_input: HashMap::new(),
             policy_timeout_input: HashMap::new(),
             pending_delete: None,
+            pending_reset: None,
             busy_label: None,
             worker_rx: None,
             status_msg: None,
@@ -143,11 +165,13 @@ impl SafeBoxApp {
             Ok((list, warnings)) => {
                 self.containers = list;
                 self.exe_choices.clear();
+                self.disk_usage.clear();
                 for c in &self.containers {
-                    if let Ok(folder) = c.folder_path()
-                        && let Ok(exes) = find_executables(&folder)
-                    {
-                        self.exe_choices.insert(c.id.clone(), exes);
+                    if let Ok(folder) = c.folder_path() {
+                        if let Ok(exes) = find_executables(&folder) {
+                            self.exe_choices.insert(c.id.clone(), exes);
+                        }
+                        self.disk_usage.insert(c.id.clone(), dir_stats(&folder));
                     }
                     self.policy_memory_input
                         .entry(c.id.clone())
@@ -242,6 +266,28 @@ impl SafeBoxApp {
         });
     }
 
+    fn start_reset(&mut self, meta: ContainerMeta, ctx: &egui::Context) {
+        if self.is_busy() {
+            return;
+        }
+        self.error_msg = None;
+        if self.running.contains_key(&meta.id) {
+            self.stop_container(&meta.id);
+        }
+        let id = meta.id.clone();
+        let name = meta.name.clone();
+        self.busy_label = Some(format!("Resetting container '{name}'..."));
+
+        let (tx, rx) = mpsc::channel();
+        let ctx_clone = ctx.clone();
+        self.worker_rx = Some(rx);
+        thread::spawn(move || {
+            let result = reset_container(&id);
+            let _ = tx.send(WorkerResult::Reset { name, id, result });
+            ctx_clone.request_repaint();
+        });
+    }
+
     fn poll_worker(&mut self) {
         let Some(rx) = &self.worker_rx else {
             return;
@@ -267,6 +313,9 @@ impl SafeBoxApp {
             WorkerResult::Delete { name, id, result } => match result {
                 Ok(()) => {
                     self.last_token_info.remove(&id);
+                    self.exe_inspections.remove(&id);
+                    self.pre_run_snapshots.remove(&id);
+                    self.activity_diffs.remove(&id);
                     self.output_logs.remove(&id);
                     self.output_truncated.remove(&id);
                     self.ephemeral_ids.remove(&id);
@@ -283,6 +332,30 @@ impl SafeBoxApp {
                     self.error_msg = Some(format!("Delete failed for '{name}': {e}"));
                 }
             },
+            WorkerResult::Reset { name, id, result } => match result {
+                Ok(_) => {
+                    self.exe_inspections.remove(&id);
+                    self.pre_run_snapshots.remove(&id);
+                    self.activity_diffs.remove(&id);
+                    self.status_msg = Some(format!("Reset container '{name}' to clean state."));
+                    self.refresh_containers();
+                }
+                Err(e) => {
+                    self.error_msg = Some(format!("Reset failed for '{name}': {e}"));
+                }
+            },
+        }
+    }
+
+    fn finish_diff(&mut self, id: &str) {
+        if let Some(before) = self.pre_run_snapshots.remove(id)
+            && let Some(meta) = self.containers.iter().find(|c| c.id == id)
+            && let Ok(folder) = meta.folder_path()
+            && let Ok(after) = snapshot_directory(&folder)
+        {
+            self.disk_usage.insert(id.to_string(), dir_stats(&folder));
+            self.activity_diffs
+                .insert(id.to_string(), diff_snapshots(&before, &after));
         }
     }
 
@@ -333,9 +406,10 @@ impl SafeBoxApp {
             if let Some(mut proc) = self.running.remove(&id) {
                 let (bytes, _) = proc.drain_output_chunk(64 * 1024);
                 self.append_output(&id, &bytes);
-                let code_str = match proc.wait() {
-                    Ok(code) => format!("exit code {code}"),
-                    Err(_) => "exited".to_string(),
+                let exit_code = proc.wait().ok();
+                let code_str = match exit_code {
+                    Some(code) => format!("exit code {code}"),
+                    None => "exited".to_string(),
                 };
                 // Dropping `proc` closes the Job Object handle (KILL_ON_JOB_CLOSE).
                 drop(proc);
@@ -343,10 +417,18 @@ impl SafeBoxApp {
                     "Container {} finished ({code_str}).",
                     &id[..id.len().min(8)]
                 ));
-                if self.ephemeral_ids.remove(&id)
-                    && let Some(meta) = self.containers.iter().find(|c| c.id == id).cloned()
-                {
-                    ephemeral_to_delete.push(meta);
+                let is_ephemeral = self.ephemeral_ids.remove(&id);
+                if is_ephemeral {
+                    if let Some(meta) = self.containers.iter().find(|c| c.id == id).cloned() {
+                        ephemeral_to_delete.push(meta);
+                    }
+                } else {
+                    if let Some(code) = exit_code
+                        && let Some(meta) = self.containers.iter_mut().find(|c| c.id == id)
+                    {
+                        let _ = record_run_result(meta, code);
+                    }
+                    self.finish_diff(&id);
                 }
             }
         }
@@ -379,6 +461,12 @@ impl SafeBoxApp {
         if self.capture_output {
             self.output_logs.insert(meta.id.clone(), String::new());
             self.output_truncated.remove(&meta.id);
+        }
+        if !ephemeral
+            && let Ok(folder) = meta.folder_path()
+            && let Ok(snap) = snapshot_directory(&folder)
+        {
+            self.pre_run_snapshots.insert(meta.id.clone(), snap);
         }
         match launch_container(meta, &opts) {
             Ok(proc) => {
@@ -426,6 +514,7 @@ impl SafeBoxApp {
             let (bytes, _) = proc.drain_output_chunk(64 * 1024);
             self.append_output(id, &bytes);
             drop(proc); // Closes Job Object handle (KILL_ON_JOB_CLOSE) and releases ContainerLock.
+            self.finish_diff(id);
             match res {
                 Ok(true) => {
                     self.status_msg = Some("Stopped container and its process tree.".into());
@@ -489,6 +578,36 @@ impl eframe::App for SafeBoxApp {
         self.poll_running(&ctx);
         self.handle_drops(&ctx);
 
+        // Apply selected theme cleanly each frame.
+        ctx.set_visuals(if self.dark_mode {
+            egui::Visuals::dark()
+        } else {
+            egui::Visuals::light()
+        });
+
+        // Keyboard shortcuts when no text input is focused and no dialog is open.
+        if !ctx.egui_wants_keyboard_input()
+            && self.pending_delete.is_none()
+            && self.pending_reset.is_none()
+            && !self.is_busy()
+            && let Some(sel_id) = self.selected_id.clone()
+            && let Some(sel_meta) = self.containers.iter().find(|c| c.id == sel_id).cloned()
+        {
+            let run_key = ctx.input_mut(|i| i.consume_key(egui::Modifiers::CTRL, egui::Key::R));
+            let stop_key = ctx.input_mut(|i| {
+                i.consume_key(egui::Modifiers::CTRL | egui::Modifiers::SHIFT, egui::Key::S)
+            });
+            let del_key =
+                ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Delete));
+            if run_key && !self.running.contains_key(&sel_meta.id) {
+                self.run_container(&sel_meta, false);
+            } else if stop_key && self.running.contains_key(&sel_meta.id) {
+                self.stop_container(&sel_meta.id);
+            } else if del_key {
+                self.pending_delete = Some(sel_meta);
+            }
+        }
+
         if !self.running.is_empty() || self.is_busy() {
             ctx.request_repaint_after(Duration::from_millis(200));
         }
@@ -503,6 +622,16 @@ impl eframe::App for SafeBoxApp {
                     egui::RichText::new("AppContainer Isolation (zero capabilities, no network)")
                         .weak(),
                 );
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    let theme_label = if self.dark_mode { "Light" } else { "Dark" };
+                    if ui
+                        .small_button(theme_label)
+                        .on_hover_text("Toggle light/dark theme")
+                        .clicked()
+                    {
+                        self.dark_mode = !self.dark_mode;
+                    }
+                });
             });
             ui.separator();
 
@@ -612,13 +741,32 @@ impl eframe::App for SafeBoxApp {
                     ui.set_min_height(300.0);
                     ui.set_width(ui.available_width());
                     ui.label(egui::RichText::new("Containers").strong());
+                    ui.add(
+                        egui::TextEdit::singleline(&mut self.search_query)
+                            .hint_text("Search containers...")
+                            .desired_width(f32::INFINITY),
+                    );
                     ui.separator();
+
+                    let needle = self.search_query.trim().to_lowercase();
+                    let filtered: Vec<&ContainerMeta> = self
+                        .containers
+                        .iter()
+                        .filter(|c| {
+                            needle.is_empty()
+                                || c.name.to_lowercase().contains(&needle)
+                                || c.id.contains(&needle)
+                                || c.notes.to_lowercase().contains(&needle)
+                        })
+                        .collect();
 
                     if self.containers.is_empty() {
                         ui.label(egui::RichText::new("No containers yet.").weak());
+                    } else if filtered.is_empty() {
+                        ui.label(egui::RichText::new("No matching containers.").weak());
                     } else {
                         egui::ScrollArea::vertical().show(ui, |ui| {
-                            for c in &self.containers {
+                            for c in filtered {
                                 let is_sel = self.selected_id.as_deref() == Some(c.id.as_str());
                                 let is_run = self.running.contains_key(&c.id);
                                 let mut badges = String::new();
@@ -658,8 +806,48 @@ impl eframe::App for SafeBoxApp {
                         );
                         ui.separator();
 
+                        ui.horizontal(|ui| {
+                            ui.label("Name:");
+                            let resp = ui.add_enabled(
+                                !is_busy,
+                                egui::TextEdit::singleline(&mut meta.name)
+                                    .desired_width(f32::INFINITY),
+                            );
+                            if resp.changed() {
+                                self.containers[idx].name = meta.name.clone();
+                            }
+                            if resp.lost_focus()
+                                && let Err(e) = save_meta(&meta)
+                            {
+                                self.error_msg = Some(format!("Failed to save name: {e}"));
+                            }
+                        });
+                        ui.horizontal(|ui| {
+                            ui.label("Notes:");
+                            let resp = ui.add_enabled(
+                                !is_busy,
+                                egui::TextEdit::singleline(&mut meta.notes)
+                                    .hint_text("Optional notes")
+                                    .desired_width(f32::INFINITY),
+                            );
+                            if resp.changed() {
+                                self.containers[idx].notes = meta.notes.clone();
+                            }
+                            if resp.lost_focus()
+                                && let Err(e) = save_meta(&meta)
+                            {
+                                self.error_msg = Some(format!("Failed to save notes: {e}"));
+                            }
+                        });
+
                         ui.label(format!("ID: {}", meta.id));
                         ui.label(format!("Profile: {}", meta.profile_name));
+                        if let Some((bytes, files)) = self.disk_usage.get(&meta.id) {
+                            ui.label(format!("Disk: {} ({files} files)", format_bytes(*bytes)));
+                        }
+                        if let (Some(ts), Some(code)) = (meta.last_run_unix, meta.last_exit_code) {
+                            ui.label(format!("Last run: unix={ts} (exit {code})"));
+                        }
                         if let Ok(folder) = meta.folder_path() {
                             ui.label(format!("Folder: {}", folder.display()));
                         }
@@ -912,12 +1100,185 @@ impl eframe::App for SafeBoxApp {
                                 self.open_container_folder(&meta);
                             }
                             if ui
+                                .add_enabled(!is_running && !is_busy, egui::Button::new("Reset"))
+                                .on_hover_text(
+                                    "Restore container folder from its original source path",
+                                )
+                                .clicked()
+                            {
+                                self.pending_reset = Some(meta.clone());
+                            }
+                            if ui
                                 .add_enabled(!is_busy, egui::Button::new("Delete"))
                                 .clicked()
                             {
                                 self.pending_delete = Some(meta.clone());
                             }
                         });
+
+                        ui.horizontal(|ui| {
+                            if ui
+                                .add_enabled(!is_running && !is_busy, egui::Button::new("Add File..."))
+                                .clicked()
+                                && let Some(src) = rfd::FileDialog::new().pick_file()
+                            {
+                                match import_extra_file(&meta.id, &src) {
+                                    Ok(dst) => {
+                                        self.status_msg = Some(format!(
+                                            "Added file '{}' to container.",
+                                            dst.file_name()
+                                                .map(|n| sanitize_display_text(
+                                                    &n.to_string_lossy(),
+                                                    128
+                                                ))
+                                                .unwrap_or_default()
+                                        ));
+                                        self.refresh_containers();
+                                    }
+                                    Err(e) => {
+                                        self.error_msg = Some(format!("Add file failed: {e}"));
+                                    }
+                                }
+                            }
+                            if ui
+                                .add_enabled(
+                                    !is_running && !is_busy,
+                                    egui::Button::new("Export File..."),
+                                )
+                                .clicked()
+                                && let Ok(folder) = meta.folder_path()
+                                && let Some(src) =
+                                    rfd::FileDialog::new().set_directory(&folder).pick_file()
+                                && let Ok(rel) = src.strip_prefix(&folder)
+                                && let Some(name) = src.file_name()
+                                && let Some(dest) = rfd::FileDialog::new()
+                                    .set_file_name(name.to_string_lossy().as_ref())
+                                    .save_file()
+                            {
+                                match export_container_file(
+                                    &meta.id,
+                                    &rel.to_string_lossy(),
+                                    &dest,
+                                ) {
+                                    Ok(()) => {
+                                        self.status_msg = Some(format!(
+                                            "Exported '{}' safely.",
+                                            sanitize_display_text(&rel.to_string_lossy(), 200)
+                                        ));
+                                    }
+                                    Err(e) => {
+                                        self.error_msg = Some(format!("Export failed: {e}"));
+                                    }
+                                }
+                            }
+                        });
+
+                        // Static PE inspection card (read-only from the container copy).
+                        ui.add_space(6.0);
+                        egui::CollapsingHeader::new("Inspect Executable")
+                            .default_open(false)
+                            .show(ui, |ui| {
+                                if !self.exe_inspections.contains_key(&meta.id)
+                                    && let Ok(exe_path) = meta.exe_path()
+                                    && let Ok(info) = inspect_executable(&exe_path)
+                                {
+                                    self.exe_inspections.insert(meta.id.clone(), info);
+                                }
+                                if ui.small_button("Refresh").clicked()
+                                    && let Ok(exe_path) = meta.exe_path()
+                                {
+                                    match inspect_executable(&exe_path) {
+                                        Ok(info) => {
+                                            self.exe_inspections.insert(meta.id.clone(), info);
+                                        }
+                                        Err(e) => {
+                                            self.error_msg =
+                                                Some(format!("Inspection failed: {e}"));
+                                        }
+                                    }
+                                }
+                                if let Some(info) = self.exe_inspections.get(&meta.id) {
+                                    ui.label(format!("Size: {}", format_bytes(info.size_bytes)));
+                                    ui.label(format!("Arch: {}", info.pe_arch));
+                                    ui.label(format!("Subsystem: {}", info.pe_subsystem));
+                                    ui.label(format!(
+                                        "Signature: {}",
+                                        if info.has_embedded_signature {
+                                            "Embedded signature present (not verified)"
+                                        } else {
+                                            "No embedded signature"
+                                        }
+                                    ));
+                                    ui.horizontal(|ui| {
+                                        ui.label(
+                                            egui::RichText::new(format!("SHA-256: {}", info.sha256))
+                                                .monospace()
+                                                .small(),
+                                        );
+                                        if ui.small_button("Copy Hash").clicked() {
+                                            ctx.copy_text(info.sha256.clone());
+                                        }
+                                    });
+                                } else {
+                                    ui.label(egui::RichText::new("Unable to inspect executable.").weak());
+                                }
+                            });
+
+                        // Post-run file activity diff.
+                        if let Some(diff) = self.activity_diffs.get(&meta.id) {
+                            ui.add_space(6.0);
+                            let summary = format!(
+                                "File Changes (+{} ~{} -{})",
+                                diff.created.len(),
+                                diff.modified.len(),
+                                diff.deleted.len()
+                            );
+                            egui::CollapsingHeader::new(summary)
+                                .default_open(!diff.is_empty())
+                                .show(ui, |ui| {
+                                    if diff.is_empty() {
+                                        ui.label(
+                                            egui::RichText::new("No file changes detected.").weak(),
+                                        );
+                                    } else {
+                                        egui::ScrollArea::vertical()
+                                            .id_salt("diff_scroll")
+                                            .max_height(120.0)
+                                            .show(ui, |ui| {
+                                                for f in &diff.created {
+                                                    ui.colored_label(
+                                                        egui::Color32::from_rgb(130, 220, 150),
+                                                        format!(
+                                                            "+ {} ({})",
+                                                            sanitize_display_text(&f.path, 200),
+                                                            format_bytes(f.size)
+                                                        ),
+                                                    );
+                                                }
+                                                for f in &diff.modified {
+                                                    ui.colored_label(
+                                                        egui::Color32::from_rgb(255, 210, 120),
+                                                        format!(
+                                                            "~ {} ({})",
+                                                            sanitize_display_text(&f.path, 200),
+                                                            format_bytes(f.size)
+                                                        ),
+                                                    );
+                                                }
+                                                for f in &diff.deleted {
+                                                    ui.colored_label(
+                                                        egui::Color32::from_rgb(255, 140, 140),
+                                                        format!(
+                                                            "- {} ({})",
+                                                            sanitize_display_text(&f.path, 200),
+                                                            format_bytes(f.size)
+                                                        ),
+                                                    );
+                                                }
+                                            });
+                                    }
+                                });
+                        }
 
                         let has_log = self.output_logs.contains_key(&meta.id);
                         if has_log || self.capture_output {
@@ -970,12 +1331,54 @@ impl eframe::App for SafeBoxApp {
             ui.add_space(8.0);
             ui.label(
                 egui::RichText::new(
-                    "Note: SafeBox reduces risk using Windows AppContainer isolation, but does not make malware safe.",
+                    "Note: SafeBox reduces risk using Windows AppContainer isolation, but does not make malware safe. Shortcuts: Ctrl+R Run, Ctrl+Shift+S Stop, Del Delete.",
                 )
                 .small()
                 .weak(),
             );
         });
+
+        // Confirmation dialog for Reset
+        if let Some(target) = self.pending_reset.clone() {
+            let mut close_dialog = false;
+            let mut do_reset = false;
+
+            egui::Window::new("Confirm Reset")
+                .collapsible(false)
+                .resizable(false)
+                .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
+                .show(&ctx, |ui| {
+                    ui.label(format!(
+                        "Reset container '{}' to a clean copy?",
+                        sanitize_display_text(&target.name, 128)
+                    ));
+                    ui.label(
+                        egui::RichText::new(format!(
+                            "Deletes all files inside the container and re-copies from:\n{}",
+                            target.source_path
+                        ))
+                        .small()
+                        .weak(),
+                    );
+                    ui.add_space(10.0);
+                    ui.horizontal(|ui| {
+                        if ui.button("Cancel").clicked() {
+                            close_dialog = true;
+                        }
+                        if ui.button("Reset").clicked() {
+                            do_reset = true;
+                            close_dialog = true;
+                        }
+                    });
+                });
+
+            if do_reset {
+                self.start_reset(target, &ctx);
+            }
+            if close_dialog {
+                self.pending_reset = None;
+            }
+        }
 
         // Confirmation dialog for Delete
         if let Some(target) = self.pending_delete.clone() {
