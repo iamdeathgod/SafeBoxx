@@ -10,8 +10,8 @@ use std::time::Duration;
 use eframe::egui;
 use safebox_core::{
     ContainerMeta, LaunchOptions, RunningProcess, delete_container, find_executables, import_app,
-    is_reparse_point, launch_container, list_containers, save_meta, system_windows_dir,
-    token::is_current_process_elevated,
+    is_reparse_point, launch_container, list_containers_with_warnings, sanitize_display_text,
+    save_meta, system_windows_dir, token::is_current_process_elevated,
 };
 
 const ICON_RGBA_64: &[u8] = include_bytes!("../../../assets/safebox_64.rgba");
@@ -37,9 +37,28 @@ fn split_args(input: &str) -> Vec<String> {
 
     while let Some(ch) = chars.next() {
         match ch {
-            // Preserve Windows backslashes unless escaping a double quote (`\"`).
-            '\\' if in_quotes && chars.peek() == Some(&'"') => {
-                cur.push(chars.next().unwrap());
+            '\\' => {
+                // Match Windows CommandLineToArgvW backslash handling before a double quote:
+                // 2n backslashes + '"' -> n literal backslashes + toggle quotes
+                // 2n+1 backslashes + '"' -> n literal backslashes + literal '"'
+                let mut count = 1usize;
+                while chars.peek() == Some(&'\\') {
+                    chars.next();
+                    count += 1;
+                }
+                if chars.peek() == Some(&'"') {
+                    for _ in 0..(count / 2) {
+                        cur.push('\\');
+                    }
+                    if count % 2 == 1 {
+                        chars.next();
+                        cur.push('"');
+                    }
+                } else {
+                    for _ in 0..count {
+                        cur.push('\\');
+                    }
+                }
                 has_token = true;
             }
             '"' => {
@@ -103,8 +122,8 @@ impl SafeBoxApp {
     }
 
     fn refresh_containers(&mut self) {
-        match list_containers() {
-            Ok(list) => {
+        match list_containers_with_warnings() {
+            Ok((list, warnings)) => {
                 self.containers = list;
                 self.exe_choices.clear();
                 for c in &self.containers {
@@ -122,6 +141,9 @@ impl SafeBoxApp {
                 {
                     self.selected_id = self.containers.first().map(|c| c.id.clone());
                 }
+                if !warnings.is_empty() {
+                    self.error_msg = Some(warnings.join("\n"));
+                }
             }
             Err(e) => {
                 self.error_msg = Some(format!("Failed to list containers: {e}"));
@@ -134,12 +156,18 @@ impl SafeBoxApp {
             return;
         }
         self.error_msg = None;
+        let extra_count = paths.len().saturating_sub(1);
         let path = paths[0].clone();
         let label = path
             .file_name()
-            .map(|n| n.to_string_lossy().into_owned())
+            .map(|n| sanitize_display_text(&n.to_string_lossy(), 128))
             .unwrap_or_else(|| path.display().to_string());
         self.busy_label = Some(format!("Copying '{label}' into isolated container..."));
+        if extra_count > 0 {
+            self.status_msg = Some(format!(
+                "Only one item is imported at a time; skipped {extra_count} additional dropped item(s)."
+            ));
+        }
 
         let (tx, rx) = mpsc::channel();
         let ctx_clone = ctx.clone();
@@ -287,10 +315,16 @@ impl SafeBoxApp {
     fn stop_container(&mut self, id: &str) {
         if let Some(proc) = self.running.remove(id) {
             self.error_msg = None;
-            let res = proc.stop();
-            drop(proc); // Closes Job Object handle (KILL_ON_JOB_CLOSE).
+            let res = proc.stop_and_wait(Duration::from_secs(3));
+            drop(proc); // Closes Job Object handle (KILL_ON_JOB_CLOSE) and releases ContainerLock.
             match res {
-                Ok(()) => self.status_msg = Some("Stopped container and its process tree.".into()),
+                Ok(true) => {
+                    self.status_msg = Some("Stopped container and its process tree.".into());
+                }
+                Ok(false) => {
+                    self.status_msg =
+                        Some("Stop requested; waiting for container process to exit.".into());
+                }
                 Err(e) => self.error_msg = Some(format!("Failed to stop container: {e}")),
             }
         }
@@ -479,7 +513,8 @@ impl eframe::App for SafeBoxApp {
                                 let is_sel = self.selected_id.as_deref() == Some(c.id.as_str());
                                 let is_run = self.running.contains_key(&c.id);
                                 let badge = if is_run { "[RUNNING] " } else { "" };
-                                let label = format!("{badge}{}", c.name);
+                                let safe_name = sanitize_display_text(&c.name, 128);
+                                let label = format!("{badge}{safe_name}");
                                 if ui.selectable_label(is_sel, label).clicked() {
                                     self.selected_id = Some(c.id.clone());
                                 }
@@ -500,7 +535,9 @@ impl eframe::App for SafeBoxApp {
                     if let Some(idx) = selected_idx {
                         let mut meta = self.containers[idx].clone();
                         let is_running = self.running.contains_key(&meta.id);
-                        ui.label(egui::RichText::new(&meta.name).heading());
+                        ui.label(
+                            egui::RichText::new(sanitize_display_text(&meta.name, 128)).heading(),
+                        );
                         ui.separator();
 
                         ui.label(format!("ID: {}", meta.id));
@@ -544,7 +581,10 @@ impl eframe::App for SafeBoxApp {
                                 }
                             }
                         } else {
-                            ui.label(format!("Entry .exe: {}", meta.entry_exe));
+                            ui.label(format!(
+                                "Entry .exe: {}",
+                                sanitize_display_text(&meta.entry_exe, 260)
+                            ));
                         }
 
                         ui.add_space(6.0);
@@ -580,8 +620,12 @@ impl eframe::App for SafeBoxApp {
                                 .add_enabled(!is_running && !is_busy, egui::Button::new("Run"))
                                 .clicked()
                             {
-                                let _ = save_meta(&meta);
-                                self.run_container(&meta);
+                                if let Err(e) = save_meta(&meta) {
+                                    self.error_msg =
+                                        Some(format!("Failed to save container metadata: {e}"));
+                                } else {
+                                    self.run_container(&meta);
+                                }
                             }
                             if ui
                                 .add_enabled(is_running && !is_busy, egui::Button::new("Stop"))
@@ -628,7 +672,10 @@ impl eframe::App for SafeBoxApp {
                 .resizable(false)
                 .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
                 .show(&ctx, |ui| {
-                    ui.label(format!("Permanently delete container '{}'?", target.name));
+                    ui.label(format!(
+                        "Permanently delete container '{}'?",
+                        sanitize_display_text(&target.name, 128)
+                    ));
                     ui.label(
                         egui::RichText::new(
                             "This stops any running process, removes its AppContainer profile, and deletes its folder without following links or junctions.",
@@ -720,6 +767,11 @@ mod tests {
         assert_eq!(
             split_args(r#"--path "C:\My App\data.txt" "" baz"#),
             vec!["--path", r"C:\My App\data.txt", "", "baz"]
+        );
+        assert_eq!(split_args(r#""C:\dir\\" next"#), vec![r"C:\dir\", "next"]);
+        assert_eq!(
+            split_args(r#""say \"hi\"" end"#),
+            vec![r#"say "hi""#, "end"]
         );
     }
 }

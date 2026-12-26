@@ -1,14 +1,15 @@
 use std::ffi::c_void;
-use std::io::Read;
 use std::os::windows::ffi::OsStrExt;
-use std::os::windows::io::FromRawHandle;
 use std::path::Path;
+use std::time::{Duration, Instant};
 
 use windows::Win32::Foundation::{
-    HANDLE, HANDLE_FLAG_INHERIT, SetHandleInformation, WAIT_OBJECT_0,
+    ERROR_BROKEN_PIPE, HANDLE, HANDLE_FLAG_INHERIT, INVALID_HANDLE_VALUE, SetHandleInformation,
+    WAIT_OBJECT_0,
 };
 use windows::Win32::Security::{SECURITY_ATTRIBUTES, SECURITY_CAPABILITIES};
-use windows::Win32::System::Pipes::CreatePipe;
+use windows::Win32::Storage::FileSystem::ReadFile;
+use windows::Win32::System::Pipes::{CreatePipe, PeekNamedPipe};
 use windows::Win32::System::Threading::{
     CREATE_NEW_CONSOLE, CREATE_SUSPENDED, CREATE_UNICODE_ENVIRONMENT, CreateProcessAsUserW,
     CreateProcessW, DETACHED_PROCESS, DeleteProcThreadAttributeList, EXTENDED_STARTUPINFO_PRESENT,
@@ -25,7 +26,7 @@ use crate::appcontainer::{
 };
 use crate::error::{Result, SafeBoxError};
 use crate::job::JobObject;
-use crate::storage::{ContainerMeta, ensure_no_reparse_points, validate_meta};
+use crate::storage::{ContainerLock, ContainerMeta, ensure_no_reparse_points, validate_meta};
 use crate::token::{
     TokenStatus, create_non_admin_token, is_current_process_elevated, verify_isolated_token,
 };
@@ -40,6 +41,60 @@ const PROCESS_CREATION_MITIGATION_POLICY_IMAGE_LOAD_NO_REMOTE_ALWAYS_ON: u64 = 0
 const BASELINE_MITIGATION_POLICY: u64 = PROCESS_CREATION_MITIGATION_POLICY_HEAP_TERMINATE_ALWAYS_ON
     | PROCESS_CREATION_MITIGATION_POLICY_EXTENSION_POINT_DISABLE_ALWAYS_ON
     | PROCESS_CREATION_MITIGATION_POLICY_IMAGE_LOAD_NO_REMOTE_ALWAYS_ON;
+
+/// Strips ANSI CSI/OSC escape sequences and C0/C1 control characters (preserving `\n`, `\r`,
+/// and `\t`) so untrusted child stdout/stderr cannot manipulate the host terminal.
+pub fn sanitize_terminal_output(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    let mut chars = input.chars().peekable();
+    while let Some(ch) = chars.next() {
+        if ch == '\x1b' {
+            match chars.peek().copied() {
+                // CSI sequence: ESC [ ... final_byte (0x40..=0x7E)
+                Some('[') => {
+                    chars.next();
+                    for c in chars.by_ref() {
+                        if ('@'..='~').contains(&c) {
+                            break;
+                        }
+                    }
+                }
+                // OSC sequence: ESC ] ... (BEL or ST = ESC \)
+                Some(']') => {
+                    chars.next();
+                    while let Some(c) = chars.next() {
+                        if c == '\x07' {
+                            break;
+                        }
+                        if c == '\x1b' && chars.peek() == Some(&'\\') {
+                            chars.next();
+                            break;
+                        }
+                    }
+                }
+                // Other 2-byte ESC sequence
+                Some(_) => {
+                    chars.next();
+                }
+                None => {}
+            }
+            continue;
+        }
+        if ch.is_control() && ch != '\n' && ch != '\r' && ch != '\t' {
+            continue;
+        }
+        out.push(ch);
+    }
+    out
+}
+
+/// Output captured from a sandboxed process via `read_output_bounded`.
+#[derive(Debug, Clone)]
+pub struct CaptureResult {
+    pub output: String,
+    pub truncated: bool,
+    pub timed_out: bool,
+}
 
 /// RAII wrapper for a PROC_THREAD_ATTRIBUTE_LIST buffer (8-byte aligned).
 struct ProcThreadAttrList {
@@ -120,14 +175,16 @@ impl Drop for SuspendedProcessGuard {
     }
 }
 
-/// Represents a running isolated container process bound to a Job Object (KILL_ON_JOB_CLOSE).
+/// Represents a running isolated container process bound to a Job Object (KILL_ON_JOB_CLOSE)
+/// and holding the cross-process `ContainerLock` for the lifetime of the run.
 pub struct RunningProcess {
     pub pid: u32,
     pub token_status: TokenStatus,
     pub job: JobObject,
     process: OwnedHandle,
     _thread: OwnedHandle,
-    stdout_reader: Option<std::fs::File>,
+    stdout_reader: Option<OwnedHandle>,
+    _lock: ContainerLock,
 }
 
 impl RunningProcess {
@@ -148,19 +205,105 @@ impl RunningProcess {
         Ok(code)
     }
 
-    /// Reads all captured stdout/stderr bytes (only available when launched with `capture_output = true`).
-    pub fn read_output(&mut self) -> Result<String> {
-        let Some(mut reader) = self.stdout_reader.take() else {
-            return Ok(String::new());
+    /// Reads captured stdout/stderr non-blockingly with a byte cap and timeout so a noisy child,
+    /// invalid UTF-8 output, or a grandchild holding the pipe handle open cannot hang or OOM the
+    /// host CLI process.
+    pub fn read_output_bounded(
+        &mut self,
+        max_bytes: usize,
+        timeout: Duration,
+    ) -> Result<CaptureResult> {
+        let Some(reader) = self.stdout_reader.take() else {
+            return Ok(CaptureResult {
+                output: String::new(),
+                truncated: false,
+                timed_out: false,
+            });
         };
-        let mut buf = String::new();
-        reader.read_to_string(&mut buf)?;
-        Ok(buf)
+
+        let start = Instant::now();
+        let mut buf: Vec<u8> = Vec::new();
+        let mut truncated = false;
+        let mut timed_out = false;
+        let mut chunk = [0u8; 4096];
+        let mut exited_at: Option<Instant> = None;
+
+        loop {
+            let mut avail: u32 = 0;
+            match unsafe { PeekNamedPipe(reader.raw(), None, 0, None, Some(&mut avail), None) } {
+                Ok(()) if avail > 0 => {
+                    let to_read = (avail as usize).min(chunk.len()) as u32;
+                    let mut read: u32 = 0;
+                    match unsafe {
+                        ReadFile(
+                            reader.raw(),
+                            Some(&mut chunk[..to_read as usize]),
+                            Some(&mut read),
+                            None,
+                        )
+                    } {
+                        Ok(()) if read > 0 => {
+                            let remaining = max_bytes.saturating_sub(buf.len());
+                            if remaining > 0 {
+                                let take = remaining.min(read as usize);
+                                buf.extend_from_slice(&chunk[..take]);
+                                if (read as usize) > remaining {
+                                    truncated = true;
+                                }
+                            } else {
+                                truncated = true;
+                            }
+                            continue;
+                        }
+                        Ok(()) => {}
+                        Err(err) if err.code() == ERROR_BROKEN_PIPE.to_hresult() => break,
+                        Err(err) => return Err(SafeBoxError::win32("ReadFile(stdout)", err)),
+                    }
+                }
+                Ok(()) => {}
+                Err(err) if err.code() == ERROR_BROKEN_PIPE.to_hresult() => break,
+                Err(err) => return Err(SafeBoxError::win32("PeekNamedPipe", err)),
+            }
+
+            if !self.is_running() {
+                let first_exit = exited_at.get_or_insert_with(Instant::now);
+                // Short grace period to drain any trailing buffered output even if a descendant
+                // process still keeps the inherited write end of the pipe open.
+                if first_exit.elapsed() >= Duration::from_millis(200) {
+                    break;
+                }
+            }
+
+            if start.elapsed() >= timeout {
+                timed_out = true;
+                break;
+            }
+
+            let wait_ms = 25u32;
+            unsafe {
+                WaitForSingleObject(self.process.raw(), wait_ms);
+            }
+        }
+
+        Ok(CaptureResult {
+            output: String::from_utf8_lossy(&buf).into_owned(),
+            truncated,
+            timed_out,
+        })
     }
 
     /// Terminates the entire Job Object process tree.
     pub fn stop(&self) -> Result<()> {
         self.job.terminate(1)
+    }
+
+    /// Terminates the Job Object process tree and waits up to `timeout` for the root process to
+    /// exit (preventing delete-vs-exit races).
+    pub fn stop_and_wait(&self, timeout: Duration) -> Result<bool> {
+        self.job.terminate(1)?;
+        let ms = timeout.as_millis().min(u32::MAX as u128) as u32;
+        let res = unsafe { WaitForSingleObject(self.process.raw(), ms) };
+        Ok(res == WAIT_OBJECT_0)
     }
 }
 
@@ -264,6 +407,7 @@ fn build_sanitized_environment(
 /// and an error is returned.
 pub fn launch_container(meta: &ContainerMeta, opts: &LaunchOptions) -> Result<RunningProcess> {
     validate_meta(meta, None)?;
+    let lock = ContainerLock::acquire(&meta.id)?;
     let container_dir = meta.folder_path()?;
     let exe_path = meta.exe_path()?;
 
@@ -280,7 +424,7 @@ pub fn launch_container(meta: &ContainerMeta, opts: &LaunchOptions) -> Result<Ru
         )));
     }
 
-    // Refuse to launch if container folder or exe path traverses any reparse point.
+    // Refuse to launch if any ancestor, container folder, or exe path traverses a reparse point.
     ensure_no_reparse_points(&container_dir, &exe_path)?;
 
     // 1. Derive AppContainer SID (must correspond to the container's dedicated profile).
@@ -369,7 +513,7 @@ pub fn launch_container(meta: &ContainerMeta, opts: &LaunchOptions) -> Result<Ru
         let wh = write_pipe.as_ref().unwrap().raw();
         startup.StartupInfo.hStdOutput = wh;
         startup.StartupInfo.hStdError = wh;
-        startup.StartupInfo.hStdInput = HANDLE::default();
+        startup.StartupInfo.hStdInput = INVALID_HANDLE_VALUE;
         true
     } else {
         creation_flags |= CREATE_NEW_CONSOLE;
@@ -449,8 +593,6 @@ pub fn launch_container(meta: &ContainerMeta, opts: &LaunchOptions) -> Result<Ru
     }
 
     let (process, thread) = guard.disarm();
-    let stdout_reader =
-        read_pipe.map(|h| unsafe { std::fs::File::from_raw_handle(h.into_raw().0) });
 
     Ok(RunningProcess {
         pid: pi.dwProcessId,
@@ -458,6 +600,19 @@ pub fn launch_container(meta: &ContainerMeta, opts: &LaunchOptions) -> Result<Ru
         job,
         process,
         _thread: thread,
-        stdout_reader,
+        stdout_reader: read_pipe,
+        _lock: lock,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::sanitize_terminal_output;
+
+    #[test]
+    fn strips_ansi_and_control_sequences() {
+        let raw =
+            "hello \x1b[31mred\x1b[0m\x1b]52;c;ZXZpbA==\x07\x1b]0;title\x1b\\!\x08\nnext\tline";
+        assert_eq!(sanitize_terminal_output(raw), "hello red!\nnext\tline");
+    }
 }

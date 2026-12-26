@@ -114,11 +114,76 @@ impl Drop for AppContainerSid {
     }
 }
 
+/// Strips Unicode bidirectional overrides/isolates and control characters from untrusted display
+/// strings (such as imported filenames) to prevent UI spoofing.
+pub fn sanitize_display_text(input: &str, max_chars: usize) -> String {
+    let mut out = String::with_capacity(input.len().min(max_chars));
+    for ch in input.chars() {
+        if out.chars().count() >= max_chars {
+            break;
+        }
+        let is_bidi = matches!(
+            ch,
+            '\u{061C}'
+                | '\u{200E}'
+                | '\u{200F}'
+                | '\u{202A}'..='\u{202E}'
+                | '\u{2066}'..='\u{2069}'
+        );
+        if ch.is_control() || is_bidi {
+            continue;
+        }
+        out.push(ch);
+    }
+    let trimmed = out.trim();
+    if trimmed.is_empty() {
+        "App".to_string()
+    } else {
+        trimmed.to_string()
+    }
+}
+
+/// Creates a brand-new AppContainer profile with zero capabilities.
+/// Fails closed if a profile with the same name already exists (preventing reuse of a profile
+/// whose capabilities or state are unknown).
+pub fn create_new_profile(profile_name: &str, display_name: &str) -> Result<AppContainerSid> {
+    let name_w = try_to_wide_null(profile_name)?;
+    let safe_display = sanitize_display_text(display_name, 128);
+    let display_w = try_to_wide_null(safe_display)?;
+    let desc_w = to_wide_null("SafeBox isolated application container");
+
+    let sid = unsafe {
+        CreateAppContainerProfile(
+            PCWSTR(name_w.as_ptr()),
+            PCWSTR(display_w.as_ptr()),
+            PCWSTR(desc_w.as_ptr()),
+            None,
+        )
+    }
+    .map_err(|e| {
+        if e.code() == ERROR_ALREADY_EXISTS.to_hresult() {
+            SafeBoxError::IsolationFailed(format!(
+                "AppContainer profile '{profile_name}' already exists"
+            ))
+        } else {
+            SafeBoxError::win32("CreateAppContainerProfile", e)
+        }
+    })?;
+
+    if sid.is_invalid() {
+        return Err(SafeBoxError::IsolationFailed(
+            "CreateAppContainerProfile returned an invalid SID".into(),
+        ));
+    }
+    Ok(AppContainerSid { sid })
+}
+
 /// Creates a new AppContainer profile with zero capabilities.
 /// If the profile already exists, derives its SID instead.
 pub fn create_or_open_profile(profile_name: &str, display_name: &str) -> Result<AppContainerSid> {
     let name_w = try_to_wide_null(profile_name)?;
-    let display_w = try_to_wide_null(display_name)?;
+    let safe_display = sanitize_display_text(display_name, 128);
+    let display_w = try_to_wide_null(safe_display)?;
     let desc_w = to_wide_null("SafeBox isolated application container");
 
     let hr = unsafe {
@@ -166,11 +231,21 @@ pub fn derive_sid(profile_name: &str) -> Result<AppContainerSid> {
 }
 
 /// Deletes an AppContainer profile. Call only after closing handles and stopping processes.
+/// Treats an already-missing profile as success so metadata cleanup cannot get permanently stuck.
 pub fn delete_profile(profile_name: &str) -> Result<()> {
     let name_w = try_to_wide_null(profile_name)?;
-    unsafe { DeleteAppContainerProfile(PCWSTR(name_w.as_ptr())) }
-        .map_err(|e| SafeBoxError::win32("DeleteAppContainerProfile", e))?;
-    Ok(())
+    match unsafe { DeleteAppContainerProfile(PCWSTR(name_w.as_ptr())) } {
+        Ok(()) => Ok(()),
+        Err(err) => {
+            let not_found = windows::Win32::Foundation::ERROR_FILE_NOT_FOUND.to_hresult();
+            let path_not_found = windows::Win32::Foundation::ERROR_PATH_NOT_FOUND.to_hresult();
+            if err.code() == not_found || err.code() == path_not_found {
+                Ok(())
+            } else {
+                Err(SafeBoxError::win32("DeleteAppContainerProfile", err))
+            }
+        }
+    }
 }
 
 struct LocalFreeGuard(HLOCAL);
@@ -214,4 +289,17 @@ pub fn appcontainer_local_appdata_path(sid: PSID) -> Result<PathBuf> {
     }
     let slice = unsafe { std::slice::from_raw_parts(folder_ptr.0, len) };
     Ok(PathBuf::from(std::ffi::OsString::from_wide(slice)))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::sanitize_display_text;
+
+    #[test]
+    fn strips_bidi_and_control_chars_from_display_text() {
+        let spoofed = "invoice\u{202E}fdp.exe\x07\n";
+        assert_eq!(sanitize_display_text(spoofed, 128), "invoicefdp.exe");
+        assert_eq!(sanitize_display_text("\u{202E}\u{200F}\x00", 128), "App");
+        assert_eq!(sanitize_display_text("abcdef", 3), "abc");
+    }
 }
