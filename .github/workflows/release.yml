@@ -47,7 +47,7 @@ jobs:
         shell: pwsh
         run: |
           $tag = "${{ github.ref_name }}"
-          if (-not $tag -or $tag -eq "main") { $tag = "v0.1.0" }
+          if (-not $tag -or $tag -eq "main") { $tag = "v0.1.1" }
           New-Item -ItemType Directory -Path dist -Force | Out-Null
 
           $stage = "dist\portable"
