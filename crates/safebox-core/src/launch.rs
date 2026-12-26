@@ -449,11 +449,27 @@ fn build_sanitized_environment(
     let ac_temp = ensure_appcontainer_temp_dir(&ac_local_appdata)?;
     let ac_temp_str = ac_temp.to_string_lossy().into_owned();
 
+    // Windows `CreateProcess*` with `SECURITY_CAPABILITIES` reads `LOCALAPPDATA` from
+    // `lpEnvironment` as the *unsandboxed* base directory and appends `\Packages\<moniker>\AC`
+    // (and `\Temp` for `TEMP`/`TMP`). Passing the already-redirected `ac_local_appdata` causes
+    // Windows to double-append `\Packages\<moniker>\AC\Packages\<moniker>\AC`.
+    let base_local_appdata = ac_local_appdata
+        .parent()
+        .and_then(|pkg_dir| pkg_dir.parent())
+        .filter(|pkgs| {
+            pkgs.file_name()
+                .is_some_and(|n| n.to_string_lossy().eq_ignore_ascii_case("Packages"))
+        })
+        .and_then(|pkgs| pkgs.parent())
+        .map(|base| base.to_path_buf())
+        .or_else(|| std::env::var_os("LOCALAPPDATA").map(std::path::PathBuf::from))
+        .ok_or(SafeBoxError::MissingEnv("LOCALAPPDATA"))?;
+
     let mut vars: Vec<(&str, String)> = vec![
         ("ComSpec", comspec.to_string_lossy().into_owned()),
         (
             "LOCALAPPDATA",
-            ac_local_appdata.to_string_lossy().into_owned(),
+            base_local_appdata.to_string_lossy().into_owned(),
         ),
         ("PATH", format!("{sys32_str};{win_str}")),
         ("PATHEXT", ".COM;.EXE;.BAT;.CMD".to_string()),
