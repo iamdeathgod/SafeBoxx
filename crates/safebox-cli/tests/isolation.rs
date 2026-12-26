@@ -498,3 +498,149 @@ fn import_rejects_invalid_policy_bounds() {
         "expected max_memory_mb error, got:\n{stderr}"
     );
 }
+
+#[test]
+fn cli_info_json_add_export_reset_and_prune() {
+    let cli = cli_path();
+    let probe = probe_path();
+
+    let suffix = Uuid::new_v4().simple().to_string();
+    let tmp = std::env::temp_dir().join(format!("safebox_it_p5_{suffix}"));
+    fs::create_dir_all(&tmp).expect("create tmp");
+    let _tmp_guard = CleanupDir(tmp.clone());
+
+    let extra = tmp.join("extra_note.txt");
+    fs::write(&extra, b"EXTRA_DATA").expect("write extra");
+    let exported = tmp.join("exported_note.txt");
+
+    // 1. Import container
+    let import_out = Command::new(&cli)
+        .args(["import", &probe.to_string_lossy()])
+        .output()
+        .expect("import");
+    assert!(import_out.status.success());
+    let import_stdout = String::from_utf8_lossy(&import_out.stdout);
+    let id = parse_field(&import_stdout, "id");
+    let folder = PathBuf::from(parse_field(&import_stdout, "folder"));
+    let _guard = CleanupContainer {
+        cli: cli.clone(),
+        id: id.clone(),
+        active: true,
+    };
+
+    // 2. list --json contains the container
+    let list_out = Command::new(&cli)
+        .args(["list", "--json"])
+        .output()
+        .expect("list --json");
+    assert!(list_out.status.success());
+    let list_json: serde_json::Value =
+        serde_json::from_slice(&list_out.stdout).expect("parse list json");
+    assert!(
+        list_json
+            .as_array()
+            .expect("list json array")
+            .iter()
+            .any(|v| v["id"] == id),
+        "expected container {id} in list --json"
+    );
+
+    // 3. info --json returns PE inspection with 64-char SHA-256
+    let info_out = Command::new(&cli)
+        .args(["info", &id, "--json"])
+        .output()
+        .expect("info --json");
+    assert!(info_out.status.success());
+    let info_json: serde_json::Value =
+        serde_json::from_slice(&info_out.stdout).expect("parse info json");
+    let sha = info_json["executable"]["sha256"]
+        .as_str()
+        .expect("executable sha256");
+    assert_eq!(sha.len(), 64);
+
+    // 4. add-file & export-file (and reject traversal)
+    let add_out = Command::new(&cli)
+        .args(["add-file", &id, &extra.to_string_lossy()])
+        .output()
+        .expect("add-file");
+    assert!(
+        add_out.status.success(),
+        "add-file failed: {}",
+        String::from_utf8_lossy(&add_out.stderr)
+    );
+    assert!(folder.join("extra_note.txt").is_file());
+
+    let bad_export = Command::new(&cli)
+        .args([
+            "export-file",
+            &id,
+            r"..\evil.txt",
+            &tmp.join("never.txt").to_string_lossy(),
+        ])
+        .output()
+        .expect("bad export-file");
+    assert!(!bad_export.status.success(), "traversal export must fail");
+
+    let exp_out = Command::new(&cli)
+        .args([
+            "export-file",
+            &id,
+            "extra_note.txt",
+            &exported.to_string_lossy(),
+        ])
+        .output()
+        .expect("export-file");
+    assert!(
+        exp_out.status.success(),
+        "export-file failed: {}",
+        String::from_utf8_lossy(&exp_out.stderr)
+    );
+    assert_eq!(
+        fs::read_to_string(&exported).expect("read exported"),
+        "EXTRA_DATA"
+    );
+
+    // 5. reset removes dirty extra file while keeping entry exe
+    let reset_out = Command::new(&cli)
+        .args(["reset", &id])
+        .output()
+        .expect("reset");
+    assert!(
+        reset_out.status.success(),
+        "reset failed: {}",
+        String::from_utf8_lossy(&reset_out.stderr)
+    );
+    assert!(
+        !folder.join("extra_note.txt").exists(),
+        "reset should remove added/dirty files"
+    );
+    assert!(folder.join("safebox-probe.exe").is_file());
+
+    // 6. prune removes an orphaned container folder with no metadata
+    let orphan_id = Uuid::new_v4().simple().to_string();
+    let orphan_dir = folder.parent().expect("containers root").join(&orphan_id);
+    fs::create_dir_all(&orphan_dir).expect("create orphan dir");
+    fs::write(orphan_dir.join("stale.txt"), b"stale").expect("write orphan file");
+
+    let prune_out = Command::new(&cli)
+        .args(["prune", "--json"])
+        .output()
+        .expect("prune --json");
+    assert!(
+        prune_out.status.success(),
+        "prune failed: {}",
+        String::from_utf8_lossy(&prune_out.stderr)
+    );
+    let prune_json: serde_json::Value =
+        serde_json::from_slice(&prune_out.stdout).expect("parse prune json");
+    assert!(
+        prune_json["removed_folders"]
+            .as_array()
+            .expect("removed_folders")
+            .iter()
+            .any(|v| v == &orphan_id),
+        "expected orphan {orphan_id} in prune report:\n{prune_json}"
+    );
+    assert!(!orphan_dir.exists(), "orphan folder should be deleted");
+    assert!(folder.exists(), "active valid container must survive prune");
+}
