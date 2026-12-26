@@ -10,6 +10,7 @@ use windows::Win32::Security::{
     TOKEN_GROUPS, TOKEN_INFORMATION_CLASS, TOKEN_MANDATORY_LABEL, TOKEN_PRIVILEGES, TOKEN_QUERY,
     TokenAppContainerSid, TokenCapabilities, TokenElevation, TokenIntegrityLevel,
     TokenIsAppContainer, TokenPrivileges, WinBuiltinAdministratorsSid,
+    WinCapabilityInternetClientSid,
 };
 use windows::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
 use windows::core::{BOOL, PWSTR};
@@ -20,6 +21,8 @@ use crate::error::{Result, SafeBoxError};
 pub const SECURITY_MANDATORY_LOW_RID: u32 = 0x1000;
 /// `CTMF_INCLUDE_APPCONTAINER` from `securitybaseapi.h`.
 const CTMF_INCLUDE_APPCONTAINER: u32 = 0x0000_0001;
+/// `SE_GROUP_ENABLED` from `winnt.h`.
+pub const SE_GROUP_ENABLED: u32 = 0x0000_0004;
 
 const DANGEROUS_PRIVILEGES: &[&str] = &[
     "SeAssignPrimaryTokenPrivilege",
@@ -120,7 +123,7 @@ pub fn inspect_process_token(process_handle: HANDLE) -> Result<TokenStatus> {
 /// Verifies that the target process token is strictly isolated:
 /// - AppContainer token
 /// - TokenAppContainerSid matches `expected_appcontainer_sid`
-/// - Zero AppContainer capabilities
+/// - TokenCapabilities matches `expected_capabilities` exactly (zero by default)
 /// - Not elevated
 /// - Low integrity or lower (<= 0x1000)
 /// - Not an active member of BUILTIN\Administrators
@@ -128,6 +131,7 @@ pub fn inspect_process_token(process_handle: HANDLE) -> Result<TokenStatus> {
 pub fn verify_isolated_token(
     process_handle: HANDLE,
     expected_appcontainer_sid: PSID,
+    expected_capabilities: &[PSID],
 ) -> Result<TokenStatus> {
     let token = open_token(process_handle, TOKEN_QUERY | TOKEN_DUPLICATE)?;
 
@@ -161,10 +165,27 @@ pub fn verify_isolated_token(
     }
 
     verify_app_container_sid(token.raw(), expected_appcontainer_sid)?;
-    verify_zero_capabilities(token.raw())?;
+    verify_expected_capabilities(token.raw(), expected_capabilities)?;
     verify_no_dangerous_privileges(token.raw())?;
 
     Ok(status)
+}
+
+/// Builds the well-known `internetClient` AppContainer capability SID (`S-1-15-3-1`) in an
+/// 8-byte-aligned buffer.
+pub fn internet_client_capability_sid() -> Result<Vec<u64>> {
+    let mut sid_buf = vec![0u64; (SECURITY_MAX_SID_SIZE as usize).div_ceil(size_of::<u64>())];
+    let mut sid_size = (sid_buf.len() * size_of::<u64>()) as u32;
+    unsafe {
+        CreateWellKnownSid(
+            WinCapabilityInternetClientSid,
+            None,
+            Some(PSID(sid_buf.as_mut_ptr().cast())),
+            &mut sid_size,
+        )
+    }
+    .map_err(|e| SafeBoxError::win32("CreateWellKnownSid(internetClient)", e))?;
+    Ok(sid_buf)
 }
 
 fn verify_app_container_sid(token: HANDLE, expected_sid: PSID) -> Result<()> {
@@ -199,7 +220,7 @@ fn verify_app_container_sid(token: HANDLE, expected_sid: PSID) -> Result<()> {
     })
 }
 
-fn verify_zero_capabilities(token: HANDLE) -> Result<()> {
+fn verify_expected_capabilities(token: HANDLE, expected_capabilities: &[PSID]) -> Result<()> {
     let (buf, len) = query_token_info_aligned(
         token,
         TokenCapabilities,
@@ -212,11 +233,50 @@ fn verify_zero_capabilities(token: HANDLE) -> Result<()> {
     }
 
     let groups = unsafe { &*(buf.as_ptr() as *const TOKEN_GROUPS) };
-    if groups.GroupCount != 0 {
+    let count = groups.GroupCount as usize;
+    if count != expected_capabilities.len() {
         return Err(SafeBoxError::IsolationFailed(format!(
-            "target process token unexpectedly has {} AppContainer capability group(s)",
-            groups.GroupCount
+            "target process token has {count} AppContainer capability group(s), expected {}",
+            expected_capabilities.len()
         )));
+    }
+    if count == 0 {
+        return Ok(());
+    }
+
+    let array_offset = offset_of!(TOKEN_GROUPS, Groups);
+    let required = count
+        .checked_mul(size_of::<SID_AND_ATTRIBUTES>())
+        .and_then(|n| n.checked_add(array_offset))
+        .ok_or_else(|| SafeBoxError::IsolationFailed("TokenCapabilities count overflow".into()))?;
+    if required > len {
+        return Err(SafeBoxError::IsolationFailed(
+            "TokenCapabilities buffer smaller than declared GroupCount".into(),
+        ));
+    }
+
+    let entries = unsafe { std::slice::from_raw_parts(groups.Groups.as_ptr(), count) };
+    let mut matched = vec![false; expected_capabilities.len()];
+    for entry in entries {
+        let actual_sid = entry.Sid;
+        if actual_sid.is_invalid() || !unsafe { IsValidSid(actual_sid) }.as_bool() {
+            return Err(SafeBoxError::IsolationFailed(
+                "TokenCapabilities contains an invalid SID".into(),
+            ));
+        }
+        let mut found = false;
+        for (idx, expected_sid) in expected_capabilities.iter().enumerate() {
+            if !matched[idx] && unsafe { EqualSid(actual_sid, *expected_sid) }.is_ok() {
+                matched[idx] = true;
+                found = true;
+                break;
+            }
+        }
+        if !found {
+            return Err(SafeBoxError::IsolationFailed(
+                "target process token contains an unexpected AppContainer capability".into(),
+            ));
+        }
     }
     Ok(())
 }

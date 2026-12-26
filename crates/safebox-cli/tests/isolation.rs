@@ -351,3 +351,150 @@ fn import_rejects_folder_containing_hardlink() {
         "expected hardlinked file error message, got:\n{stderr}"
     );
 }
+
+#[test]
+fn run_once_ephemeral_cleans_up_on_exit() {
+    let cli = cli_path();
+    let probe = probe_path();
+
+    let out = Command::new(&cli)
+        .args([
+            "run-once",
+            &probe.to_string_lossy(),
+            "--capture",
+            "--",
+            "--sleep-ms",
+            "100",
+        ])
+        .output()
+        .expect("run-once failed to spawn");
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        out.status.success(),
+        "run-once failed:\nstdout:\n{stdout}\nstderr:\n{stderr}"
+    );
+    assert!(
+        stdout.contains("SLEEP_DONE"),
+        "expected SLEEP_DONE in run-once output:\n{stdout}"
+    );
+    let id = stdout
+        .lines()
+        .find_map(|l| l.strip_prefix("Running ephemeral container "))
+        .expect("missing ephemeral container id line")
+        .trim()
+        .to_string();
+    assert!(
+        stdout.contains(&format!("Deleted ephemeral container {id}")),
+        "expected ephemeral delete confirmation in output:\n{stdout}"
+    );
+
+    let list_out = Command::new(&cli)
+        .args(["list"])
+        .output()
+        .expect("list failed");
+    let list_stdout = String::from_utf8_lossy(&list_out.stdout);
+    assert!(
+        !list_stdout.contains(&id),
+        "ephemeral container {id} must not remain in list:\n{list_stdout}"
+    );
+}
+
+#[test]
+fn container_lock_rejects_concurrent_delete() {
+    let cli = cli_path();
+    let probe = probe_path();
+
+    let import_out = Command::new(&cli)
+        .args(["import", &probe.to_string_lossy()])
+        .output()
+        .expect("run import");
+    assert!(import_out.status.success());
+    let id = parse_field(&String::from_utf8_lossy(&import_out.stdout), "id");
+    let _guard = CleanupContainer {
+        cli: cli.clone(),
+        id: id.clone(),
+        active: true,
+    };
+
+    let running = Command::new(&cli)
+        .args(["run", &id, "--capture", "--", "--sleep-ms", "4000"])
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .expect("spawn sleeping run");
+
+    // Wait briefly so the running process acquires ContainerLock.
+    std::thread::sleep(Duration::from_millis(800));
+
+    let del_out = Command::new(&cli)
+        .args(["delete", &id])
+        .output()
+        .expect("concurrent delete");
+    assert!(
+        !del_out.status.success(),
+        "concurrent delete while container is running must fail"
+    );
+    let del_stderr = String::from_utf8_lossy(&del_out.stderr).to_lowercase();
+    assert!(
+        del_stderr.contains("in use") || del_stderr.contains("lock"),
+        "expected lock contention error, got:\n{del_stderr}"
+    );
+
+    let run_out = running.wait_with_output().expect("wait sleeping run");
+    assert!(run_out.status.success());
+}
+
+#[test]
+fn capture_timeout_terminates_hung_process() {
+    let cli = cli_path();
+    let probe = probe_path();
+
+    let out = Command::new(&cli)
+        .args([
+            "run-once",
+            &probe.to_string_lossy(),
+            "--capture",
+            "--timeout",
+            "2",
+            "--",
+            "--sleep-ms",
+            "30000",
+        ])
+        .output()
+        .expect("run-once timeout");
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        out.status.success(),
+        "run-once timeout failed:\nstdout:\n{stdout}\nstderr:\n{stderr}"
+    );
+    assert!(
+        stderr.contains("timed out after 2s"),
+        "expected timeout warning on stderr:\n{stderr}"
+    );
+    assert!(
+        !stdout.contains("SLEEP_DONE"),
+        "process should have been terminated before completing sleep:\n{stdout}"
+    );
+}
+
+#[test]
+fn import_rejects_invalid_policy_bounds() {
+    let cli = cli_path();
+    let probe = probe_path();
+
+    let out = Command::new(&cli)
+        .args(["import", &probe.to_string_lossy(), "--max-memory-mb", "4"])
+        .output()
+        .expect("run import bad mem");
+    assert!(
+        !out.status.success(),
+        "out-of-range max_memory_mb must fail"
+    );
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("max_memory_mb"),
+        "expected max_memory_mb error, got:\n{stderr}"
+    );
+}

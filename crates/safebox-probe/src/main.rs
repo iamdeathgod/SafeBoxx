@@ -114,6 +114,19 @@ fn main() -> ExitCode {
         return ExitCode::SUCCESS;
     }
 
+    // Helper mode: sleep for a requested duration (used by timeout and lock contention tests).
+    if args.get(1).map(|s| s.as_str()) == Some("--sleep-ms") {
+        let ms: u64 = args
+            .get(2)
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(10_000)
+            .min(60_000);
+        println!("SLEEPING_MS: {ms}");
+        std::thread::sleep(Duration::from_millis(ms));
+        println!("SLEEP_DONE");
+        return ExitCode::SUCCESS;
+    }
+
     // Usage: safebox-probe <docs_canary_file> <outside_write_target> [tcp_addr] [cross_container_file] [udp_addr]
     let docs_canary = args.get(1).map(PathBuf::from);
     let outside_write = args.get(2).map(PathBuf::from);

@@ -33,6 +33,34 @@ const MAX_COPY_DEPTH: usize = 32;
 const MAX_COPY_FILES: usize = 10_000;
 const MAX_COPY_BYTES: u64 = 2 * 1024 * 1024 * 1024;
 
+pub const MIN_MEMORY_LIMIT_MB: u32 = 16;
+pub const MAX_MEMORY_LIMIT_MB: u32 = 32 * 1024;
+pub const MIN_PROCESS_LIMIT: u32 = 1;
+pub const MAX_PROCESS_LIMIT: u32 = 1024;
+pub const MIN_TIMEOUT_SECS: u64 = 1;
+pub const MAX_TIMEOUT_SECS: u64 = 86_400;
+
+/// Per-container sandbox policy overrides. The default matches SafeBox's strict zero-capability
+/// baseline with clipboard blocked and conservative memory/process caps.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ContainerPolicy {
+    /// Optional Job Object memory cap in MiB (None = 4096 MiB on 64-bit / 1024 MiB on 32-bit).
+    #[serde(default)]
+    pub max_memory_mb: Option<u32>,
+    /// Optional Job Object active process limit (None = 64).
+    #[serde(default)]
+    pub max_processes: Option<u32>,
+    /// Opt-in clipboard read/write access (default false: blocked via Job UI restrictions).
+    #[serde(default)]
+    pub allow_clipboard: bool,
+    /// Opt-in outbound internet capability (`internetClient`, S-1-15-3-1). Default false.
+    #[serde(default)]
+    pub allow_internet: bool,
+    /// Optional default capture timeout in seconds (None = 120s).
+    #[serde(default)]
+    pub timeout_secs: Option<u64>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ContainerMeta {
     pub id: String,
@@ -44,6 +72,9 @@ pub struct ContainerMeta {
     /// Optional command-line arguments passed when launching from the GUI.
     #[serde(default)]
     pub args: String,
+    /// Optional per-container sandbox policy overrides.
+    #[serde(default)]
+    pub policy: ContainerPolicy,
 }
 
 impl ContainerMeta {
@@ -177,6 +208,32 @@ pub fn expected_profile_name(id: &str) -> String {
     format!("SafeBox.{id}")
 }
 
+/// Validates per-container policy overrides so tampered JSON cannot set zero/overflowing limits.
+pub fn validate_policy(policy: &ContainerPolicy) -> Result<()> {
+    if let Some(mb) = policy.max_memory_mb
+        && !(MIN_MEMORY_LIMIT_MB..=MAX_MEMORY_LIMIT_MB).contains(&mb)
+    {
+        return Err(SafeBoxError::InvalidPath(format!(
+            "policy max_memory_mb {mb} out of allowed range ({MIN_MEMORY_LIMIT_MB}..={MAX_MEMORY_LIMIT_MB})"
+        )));
+    }
+    if let Some(procs) = policy.max_processes
+        && !(MIN_PROCESS_LIMIT..=MAX_PROCESS_LIMIT).contains(&procs)
+    {
+        return Err(SafeBoxError::InvalidPath(format!(
+            "policy max_processes {procs} out of allowed range ({MIN_PROCESS_LIMIT}..={MAX_PROCESS_LIMIT})"
+        )));
+    }
+    if let Some(secs) = policy.timeout_secs
+        && !(MIN_TIMEOUT_SECS..=MAX_TIMEOUT_SECS).contains(&secs)
+    {
+        return Err(SafeBoxError::InvalidPath(format!(
+            "policy timeout_secs {secs} out of allowed range ({MIN_TIMEOUT_SECS}..={MAX_TIMEOUT_SECS})"
+        )));
+    }
+    Ok(())
+}
+
 /// Validates container metadata invariants so tampered JSON cannot redirect SafeBox to a
 /// different container folder, AppContainer profile SID, or executable path.
 pub fn validate_meta(meta: &ContainerMeta, expected_id: Option<&str>) -> Result<()> {
@@ -211,6 +268,7 @@ pub fn validate_meta(meta: &ContainerMeta, expected_id: Option<&str>) -> Result<
         ));
     }
     validate_relative_safe_path(Path::new(&meta.entry_exe))?;
+    validate_policy(&meta.policy)?;
     Ok(())
 }
 
@@ -912,6 +970,7 @@ pub fn import_app(source: &Path, preferred_entry: Option<&str>) -> Result<Contai
             entry_exe,
             source_path: source.display().to_string(),
             args: String::new(),
+            policy: ContainerPolicy::default(),
         };
 
         save_meta(&meta)?;
@@ -1090,8 +1149,41 @@ mod tests {
             entry_exe: "app.exe".to_string(),
             source_path: r"C:\Temp\app.exe".to_string(),
             args: String::new(),
+            policy: ContainerPolicy::default(),
         };
         assert!(validate_meta(&valid, Some(id)).is_ok());
+
+        let mut bad_mem = valid.clone();
+        bad_mem.policy.max_memory_mb = Some(4);
+        assert!(validate_meta(&bad_mem, Some(id)).is_err());
+
+        let mut bad_procs = valid.clone();
+        bad_procs.policy.max_processes = Some(0);
+        assert!(validate_meta(&bad_procs, Some(id)).is_err());
+
+        let mut bad_timeout = valid.clone();
+        bad_timeout.policy.timeout_secs = Some(0);
+        assert!(validate_meta(&bad_timeout, Some(id)).is_err());
+
+        let mut ok_policy = valid.clone();
+        ok_policy.policy = ContainerPolicy {
+            max_memory_mb: Some(512),
+            max_processes: Some(16),
+            allow_clipboard: true,
+            allow_internet: true,
+            timeout_secs: Some(30),
+        };
+        assert!(validate_meta(&ok_policy, Some(id)).is_ok());
+
+        // Legacy metadata JSON without `policy` field must deserialize with strict defaults.
+        let legacy_json = format!(
+            r#"{{"id":"{id}","name":"app.exe","profile_name":"SafeBox.{id}","entry_exe":"app.exe","source_path":"C:\\Temp\\app.exe"}}"#
+        );
+        let legacy: ContainerMeta = serde_json::from_str(&legacy_json).unwrap();
+        assert_eq!(legacy.policy, ContainerPolicy::default());
+        assert!(!legacy.policy.allow_internet);
+        assert!(!legacy.policy.allow_clipboard);
+        assert!(validate_meta(&legacy, Some(id)).is_ok());
 
         let other_id = "fedcba9876543210fedcba9876543210";
         assert!(validate_meta(&valid, Some(other_id)).is_err());

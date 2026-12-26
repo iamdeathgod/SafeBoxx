@@ -1,6 +1,6 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::process::Command;
 use std::sync::mpsc::{self, Receiver};
@@ -9,12 +9,15 @@ use std::time::Duration;
 
 use eframe::egui;
 use safebox_core::{
-    ContainerMeta, LaunchOptions, RunningProcess, delete_container, find_executables, import_app,
-    is_reparse_point, launch_container, list_containers_with_warnings, sanitize_display_text,
-    save_meta, system_windows_dir, token::is_current_process_elevated,
+    ContainerMeta, LaunchOptions, MAX_MEMORY_LIMIT_MB, MAX_PROCESS_LIMIT, MAX_TIMEOUT_SECS,
+    MIN_MEMORY_LIMIT_MB, MIN_PROCESS_LIMIT, MIN_TIMEOUT_SECS, RunningProcess, delete_container,
+    find_executables, import_app, is_reparse_point, launch_container,
+    list_containers_with_warnings, sanitize_display_text, sanitize_terminal_output, save_meta,
+    system_windows_dir, token::is_current_process_elevated, validate_policy,
 };
 
 const ICON_RGBA_64: &[u8] = include_bytes!("../../../assets/safebox_64.rgba");
+const GUI_MAX_OUTPUT_BYTES: usize = 1024 * 1024;
 
 enum WorkerResult {
     Import {
@@ -89,6 +92,13 @@ struct SafeBoxApp {
     running: HashMap<String, RunningProcess>,
     last_token_info: HashMap<String, String>,
     exe_choices: HashMap<String, Vec<String>>,
+    output_logs: HashMap<String, String>,
+    output_truncated: HashSet<String>,
+    ephemeral_ids: HashSet<String>,
+    capture_output: bool,
+    policy_memory_input: HashMap<String, String>,
+    policy_procs_input: HashMap<String, String>,
+    policy_timeout_input: HashMap<String, String>,
     pending_delete: Option<ContainerMeta>,
     busy_label: Option<String>,
     worker_rx: Option<Receiver<WorkerResult>>,
@@ -106,6 +116,13 @@ impl SafeBoxApp {
             running: HashMap::new(),
             last_token_info: HashMap::new(),
             exe_choices: HashMap::new(),
+            output_logs: HashMap::new(),
+            output_truncated: HashSet::new(),
+            ephemeral_ids: HashSet::new(),
+            capture_output: false,
+            policy_memory_input: HashMap::new(),
+            policy_procs_input: HashMap::new(),
+            policy_timeout_input: HashMap::new(),
             pending_delete: None,
             busy_label: None,
             worker_rx: None,
@@ -132,6 +149,30 @@ impl SafeBoxApp {
                     {
                         self.exe_choices.insert(c.id.clone(), exes);
                     }
+                    self.policy_memory_input
+                        .entry(c.id.clone())
+                        .or_insert_with(|| {
+                            c.policy
+                                .max_memory_mb
+                                .map(|v| v.to_string())
+                                .unwrap_or_default()
+                        });
+                    self.policy_procs_input
+                        .entry(c.id.clone())
+                        .or_insert_with(|| {
+                            c.policy
+                                .max_processes
+                                .map(|v| v.to_string())
+                                .unwrap_or_default()
+                        });
+                    self.policy_timeout_input
+                        .entry(c.id.clone())
+                        .or_insert_with(|| {
+                            c.policy
+                                .timeout_secs
+                                .map(|v| v.to_string())
+                                .unwrap_or_default()
+                        });
                 }
                 if self.selected_id.is_none()
                     || !self
@@ -226,6 +267,12 @@ impl SafeBoxApp {
             WorkerResult::Delete { name, id, result } => match result {
                 Ok(()) => {
                     self.last_token_info.remove(&id);
+                    self.output_logs.remove(&id);
+                    self.output_truncated.remove(&id);
+                    self.ephemeral_ids.remove(&id);
+                    self.policy_memory_input.remove(&id);
+                    self.policy_procs_input.remove(&id);
+                    self.policy_timeout_input.remove(&id);
                     self.status_msg = Some(format!("Deleted container '{name}'."));
                     if self.selected_id.as_deref() == Some(&id) {
                         self.selected_id = None;
@@ -239,21 +286,53 @@ impl SafeBoxApp {
         }
     }
 
-    fn poll_running(&mut self) {
-        let finished: Vec<String> = self
-            .running
-            .iter()
-            .filter_map(|(id, proc)| {
-                if !proc.is_running() {
-                    Some(id.clone())
-                } else {
-                    None
-                }
-            })
-            .collect();
+    fn append_output(&mut self, id: &str, bytes: &[u8]) {
+        if bytes.is_empty() {
+            return;
+        }
+        let log = self.output_logs.entry(id.to_string()).or_default();
+        let remaining = GUI_MAX_OUTPUT_BYTES.saturating_sub(log.len());
+        if remaining == 0 {
+            self.output_truncated.insert(id.to_string());
+            return;
+        }
+        let text = sanitize_terminal_output(&String::from_utf8_lossy(bytes));
+        if text.len() > remaining {
+            let mut end = remaining;
+            while !text.is_char_boundary(end) && end > 0 {
+                end -= 1;
+            }
+            log.push_str(&text[..end]);
+            self.output_truncated.insert(id.to_string());
+        } else {
+            log.push_str(&text);
+        }
+    }
 
+    fn poll_running(&mut self, ctx: &egui::Context) {
+        let ids: Vec<String> = self.running.keys().cloned().collect();
+        let mut finished = Vec::new();
+        for id in ids {
+            let chunk = if let Some(proc) = self.running.get_mut(&id) {
+                let (bytes, _) = proc.drain_output_chunk(64 * 1024);
+                let alive = proc.is_running();
+                Some((bytes, alive))
+            } else {
+                None
+            };
+            if let Some((bytes, alive)) = chunk {
+                self.append_output(&id, &bytes);
+                if !alive {
+                    finished.push(id);
+                }
+            }
+        }
+
+        let mut ephemeral_to_delete = Vec::new();
         for id in finished {
-            if let Some(proc) = self.running.remove(&id) {
+            if let Some(mut proc) = self.running.remove(&id) {
+                let (bytes, _) = proc.drain_output_chunk(64 * 1024);
+                self.append_output(&id, &bytes);
                 let code_str = match proc.wait() {
                     Ok(code) => format!("exit code {code}"),
                     Err(_) => "exited".to_string(),
@@ -264,7 +343,15 @@ impl SafeBoxApp {
                     "Container {} finished ({code_str}).",
                     &id[..id.len().min(8)]
                 ));
+                if self.ephemeral_ids.remove(&id)
+                    && let Some(meta) = self.containers.iter().find(|c| c.id == id).cloned()
+                {
+                    ephemeral_to_delete.push(meta);
+                }
             }
+        }
+        if let Some(meta) = ephemeral_to_delete.into_iter().next() {
+            self.start_delete(meta, ctx);
         }
     }
 
@@ -280,22 +367,37 @@ impl SafeBoxApp {
         self.start_import(paths, ctx);
     }
 
-    fn run_container(&mut self, meta: &ContainerMeta) {
+    fn run_container(&mut self, meta: &ContainerMeta, ephemeral: bool) {
         if self.running.contains_key(&meta.id) || self.is_busy() {
             return;
         }
         self.error_msg = None;
         let opts = LaunchOptions {
             args: split_args(&meta.args),
-            capture_output: false,
+            capture_output: self.capture_output,
         };
+        if self.capture_output {
+            self.output_logs.insert(meta.id.clone(), String::new());
+            self.output_truncated.remove(&meta.id);
+        }
         match launch_container(meta, &opts) {
             Ok(proc) => {
+                if ephemeral {
+                    self.ephemeral_ids.insert(meta.id.clone());
+                } else {
+                    self.ephemeral_ids.remove(&meta.id);
+                }
                 let ts = &proc.token_status;
+                let eph_tag = if ephemeral { " | Ephemeral" } else { "" };
+                let net_tag = if meta.policy.allow_internet {
+                    " | Net: ON"
+                } else {
+                    ""
+                };
                 self.last_token_info.insert(
                     meta.id.clone(),
                     format!(
-                        "PID {} | AppContainer: {} | Elevated: {} | Integrity: 0x{:X} | Admin: {}",
+                        "PID {} | AppContainer: {} | Elevated: {} | Integrity: 0x{:X} | Admin: {}{eph_tag}{net_tag}",
                         proc.pid,
                         ts.is_app_container,
                         ts.is_elevated,
@@ -303,7 +405,12 @@ impl SafeBoxApp {
                         ts.is_admin_member
                     ),
                 );
-                self.status_msg = Some(format!("Running '{}' (PID {}).", meta.name, proc.pid));
+                let label = if ephemeral {
+                    format!("Running '{}' ephemerally (PID {}).", meta.name, proc.pid)
+                } else {
+                    format!("Running '{}' (PID {}).", meta.name, proc.pid)
+                };
+                self.status_msg = Some(label);
                 self.running.insert(meta.id.clone(), proc);
             }
             Err(e) => {
@@ -313,9 +420,11 @@ impl SafeBoxApp {
     }
 
     fn stop_container(&mut self, id: &str) {
-        if let Some(proc) = self.running.remove(id) {
+        if let Some(mut proc) = self.running.remove(id) {
             self.error_msg = None;
             let res = proc.stop_and_wait(Duration::from_secs(3));
+            let (bytes, _) = proc.drain_output_chunk(64 * 1024);
+            self.append_output(id, &bytes);
             drop(proc); // Closes Job Object handle (KILL_ON_JOB_CLOSE) and releases ContainerLock.
             match res {
                 Ok(true) => {
@@ -377,7 +486,7 @@ impl eframe::App for SafeBoxApp {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
         self.poll_worker();
-        self.poll_running();
+        self.poll_running(&ctx);
         self.handle_drops(&ctx);
 
         if !self.running.is_empty() || self.is_busy() {
@@ -512,9 +621,18 @@ impl eframe::App for SafeBoxApp {
                             for c in &self.containers {
                                 let is_sel = self.selected_id.as_deref() == Some(c.id.as_str());
                                 let is_run = self.running.contains_key(&c.id);
-                                let badge = if is_run { "[RUNNING] " } else { "" };
+                                let mut badges = String::new();
+                                if is_run {
+                                    badges.push_str("[RUNNING] ");
+                                }
+                                if c.policy.allow_internet {
+                                    badges.push_str("[NET] ");
+                                }
+                                if c.policy.allow_clipboard {
+                                    badges.push_str("[CLIP] ");
+                                }
                                 let safe_name = sanitize_display_text(&c.name, 128);
-                                let label = format!("{badge}{safe_name}");
+                                let label = format!("{badges}{safe_name}");
                                 if ui.selectable_label(is_sel, label).clicked() {
                                     self.selected_id = Some(c.id.clone());
                                 }
@@ -605,6 +723,148 @@ impl eframe::App for SafeBoxApp {
                             }
                         });
 
+                        ui.add_space(6.0);
+                        ui.checkbox(
+                            &mut self.capture_output,
+                            "Capture stdout/stderr in Output panel (for console tools)",
+                        );
+
+                        egui::CollapsingHeader::new("Sandbox Policy")
+                            .default_open(meta.policy.allow_internet || meta.policy.allow_clipboard)
+                            .show(ui, |ui| {
+                                let mut policy_changed = false;
+                                ui.add_enabled_ui(!is_running && !is_busy, |ui| {
+                                    let net_enabled = meta.policy.allow_internet;
+                                    if ui
+                                        .checkbox(
+                                            &mut meta.policy.allow_internet,
+                                            egui::RichText::new(
+                                                "Allow outbound internet (internetClient, S-1-15-3-1)",
+                                            )
+                                            .color(if net_enabled {
+                                                egui::Color32::from_rgb(255, 190, 100)
+                                            } else {
+                                                ui.visuals().text_color()
+                                            }),
+                                        )
+                                        .changed()
+                                    {
+                                        policy_changed = true;
+                                    }
+                                    let clip_enabled = meta.policy.allow_clipboard;
+                                    if ui
+                                        .checkbox(
+                                            &mut meta.policy.allow_clipboard,
+                                            egui::RichText::new("Allow clipboard read/write")
+                                                .color(if clip_enabled {
+                                                    egui::Color32::from_rgb(255, 190, 100)
+                                                } else {
+                                                    ui.visuals().text_color()
+                                                }),
+                                        )
+                                        .changed()
+                                    {
+                                        policy_changed = true;
+                                    }
+
+                                    let mem_str = self
+                                        .policy_memory_input
+                                        .entry(meta.id.clone())
+                                        .or_default();
+                                    let procs_str = self
+                                        .policy_procs_input
+                                        .entry(meta.id.clone())
+                                        .or_default();
+                                    let timeout_str = self
+                                        .policy_timeout_input
+                                        .entry(meta.id.clone())
+                                        .or_default();
+
+                                    ui.horizontal(|ui| {
+                                        ui.label("Max RAM (MiB):");
+                                        ui.add(
+                                            egui::TextEdit::singleline(mem_str)
+                                                .desired_width(70.0)
+                                                .hint_text("4096"),
+                                        );
+                                        ui.label("Max procs:");
+                                        ui.add(
+                                            egui::TextEdit::singleline(procs_str)
+                                                .desired_width(50.0)
+                                                .hint_text("64"),
+                                        );
+                                        ui.label("Timeout (s):");
+                                        ui.add(
+                                            egui::TextEdit::singleline(timeout_str)
+                                                .desired_width(55.0)
+                                                .hint_text("120"),
+                                        );
+                                    });
+                                    if ui.small_button("Save Limits").clicked() {
+                                        let parse_opt_u32 = |raw: &str, name: &str| -> Result<Option<u32>, String> {
+                                            let t = raw.trim();
+                                            if t.is_empty() {
+                                                Ok(None)
+                                            } else {
+                                                t.parse::<u32>()
+                                                    .map(Some)
+                                                    .map_err(|_| format!("Invalid {name}: '{t}'"))
+                                            }
+                                        };
+                                        let parse_opt_u64 = |raw: &str, name: &str| -> Result<Option<u64>, String> {
+                                            let t = raw.trim();
+                                            if t.is_empty() {
+                                                Ok(None)
+                                            } else {
+                                                t.parse::<u64>()
+                                                    .map(Some)
+                                                    .map_err(|_| format!("Invalid {name}: '{t}'"))
+                                            }
+                                        };
+                                        match (
+                                            parse_opt_u32(
+                                                mem_str,
+                                                &format!("RAM ({MIN_MEMORY_LIMIT_MB}..={MAX_MEMORY_LIMIT_MB})"),
+                                            ),
+                                            parse_opt_u32(
+                                                procs_str,
+                                                &format!("max procs ({MIN_PROCESS_LIMIT}..={MAX_PROCESS_LIMIT})"),
+                                            ),
+                                            parse_opt_u64(
+                                                timeout_str,
+                                                &format!("timeout ({MIN_TIMEOUT_SECS}..={MAX_TIMEOUT_SECS})"),
+                                            ),
+                                        ) {
+                                            (Ok(mem), Ok(procs), Ok(timeout)) => {
+                                                meta.policy.max_memory_mb = mem;
+                                                meta.policy.max_processes = procs;
+                                                meta.policy.timeout_secs = timeout;
+                                                match validate_policy(&meta.policy) {
+                                                    Ok(()) => policy_changed = true,
+                                                    Err(e) => {
+                                                        self.error_msg = Some(format!(
+                                                            "Invalid policy: {e}"
+                                                        ));
+                                                    }
+                                                }
+                                            }
+                                            (Err(e), _, _) | (_, Err(e), _) | (_, _, Err(e)) => {
+                                                self.error_msg = Some(e);
+                                            }
+                                        }
+                                    }
+                                });
+                                if policy_changed {
+                                    if let Err(e) = save_meta(&meta) {
+                                        self.error_msg =
+                                            Some(format!("Failed to save policy: {e}"));
+                                    } else {
+                                        self.containers[idx].policy = meta.policy.clone();
+                                        self.status_msg = Some("Saved container policy.".into());
+                                    }
+                                }
+                            });
+
                         if let Some(info) = self.last_token_info.get(&meta.id) {
                             ui.add_space(6.0);
                             ui.label(
@@ -614,7 +874,7 @@ impl eframe::App for SafeBoxApp {
                             );
                         }
 
-                        ui.add_space(14.0);
+                        ui.add_space(12.0);
                         ui.horizontal(|ui| {
                             if ui
                                 .add_enabled(!is_running && !is_busy, egui::Button::new("Run"))
@@ -624,7 +884,19 @@ impl eframe::App for SafeBoxApp {
                                     self.error_msg =
                                         Some(format!("Failed to save container metadata: {e}"));
                                 } else {
-                                    self.run_container(&meta);
+                                    self.run_container(&meta, false);
+                                }
+                            }
+                            if ui
+                                .add_enabled(!is_running && !is_busy, egui::Button::new("Run Once"))
+                                .on_hover_text("Run and automatically delete container on exit")
+                                .clicked()
+                            {
+                                if let Err(e) = save_meta(&meta) {
+                                    self.error_msg =
+                                        Some(format!("Failed to save container metadata: {e}"));
+                                } else {
+                                    self.run_container(&meta, true);
                                 }
                             }
                             if ui
@@ -646,6 +918,49 @@ impl eframe::App for SafeBoxApp {
                                 self.pending_delete = Some(meta.clone());
                             }
                         });
+
+                        let has_log = self.output_logs.contains_key(&meta.id);
+                        if has_log || self.capture_output {
+                            ui.add_space(8.0);
+                            let truncated = self.output_truncated.contains(&meta.id);
+                            let header = if truncated {
+                                "Output (truncated at 1 MiB)"
+                            } else {
+                                "Output"
+                            };
+                            egui::CollapsingHeader::new(header)
+                                .default_open(has_log)
+                                .show(ui, |ui| {
+                                    ui.horizontal(|ui| {
+                                        if ui.small_button("Copy").clicked()
+                                            && let Some(text) = self.output_logs.get(&meta.id)
+                                        {
+                                            ctx.copy_text(text.clone());
+                                        }
+                                        if ui.small_button("Clear").clicked() {
+                                            self.output_logs.remove(&meta.id);
+                                            self.output_truncated.remove(&meta.id);
+                                        }
+                                    });
+                                    let log_text = self
+                                        .output_logs
+                                        .get(&meta.id)
+                                        .map(|s| s.as_str())
+                                        .unwrap_or("No captured output yet.");
+                                    egui::ScrollArea::vertical()
+                                        .id_salt("output_scroll")
+                                        .max_height(150.0)
+                                        .stick_to_bottom(true)
+                                        .show(ui, |ui| {
+                                            ui.add(
+                                                egui::Label::new(
+                                                    egui::RichText::new(log_text).monospace().small(),
+                                                )
+                                                .selectable(true),
+                                            );
+                                        });
+                                });
+                        }
                     } else {
                         ui.label(egui::RichText::new("Select or add an app to begin.").weak());
                     }
