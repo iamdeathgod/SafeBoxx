@@ -2,13 +2,16 @@ use std::ffi::OsStr;
 use std::mem::ManuallyDrop;
 use std::os::windows::ffi::{OsStrExt, OsStringExt};
 use std::path::PathBuf;
-use windows::Win32::Foundation::{CloseHandle, ERROR_ALREADY_EXISTS, HANDLE};
+use windows::Win32::Foundation::{CloseHandle, ERROR_ALREADY_EXISTS, HANDLE, HLOCAL, LocalFree};
+use windows::Win32::Security::Authorization::ConvertSidToStringSidW;
 use windows::Win32::Security::Isolation::{
-    CreateAppContainerProfile, DeleteAppContainerProfile, DeriveAppContainerSidFromAppContainerName,
+    CreateAppContainerProfile, DeleteAppContainerProfile,
+    DeriveAppContainerSidFromAppContainerName, GetAppContainerFolderPath,
 };
 use windows::Win32::Security::{FreeSid, PSID};
+use windows::Win32::System::Com::CoTaskMemFree;
 use windows::Win32::System::SystemInformation::GetSystemWindowsDirectoryW;
-use windows::core::PCWSTR;
+use windows::core::{PCWSTR, PWSTR};
 
 use crate::error::{Result, SafeBoxError};
 
@@ -168,4 +171,47 @@ pub fn delete_profile(profile_name: &str) -> Result<()> {
     unsafe { DeleteAppContainerProfile(PCWSTR(name_w.as_ptr())) }
         .map_err(|e| SafeBoxError::win32("DeleteAppContainerProfile", e))?;
     Ok(())
+}
+
+struct LocalFreeGuard(HLOCAL);
+impl Drop for LocalFreeGuard {
+    fn drop(&mut self) {
+        if !self.0.is_invalid() {
+            unsafe {
+                let _ = LocalFree(Some(self.0));
+            }
+        }
+    }
+}
+
+struct CoTaskMemGuard(*mut core::ffi::c_void);
+impl Drop for CoTaskMemGuard {
+    fn drop(&mut self) {
+        if !self.0.is_null() {
+            unsafe {
+                CoTaskMemFree(Some(self.0));
+            }
+        }
+    }
+}
+
+/// Resolves the AppContainer's dedicated local app data folder via `GetAppContainerFolderPath`
+/// (required in custom `lpEnvironment` blocks so `CreateProcess*` succeeds instead of failing
+/// with `ERROR_ENVVAR_NOT_FOUND` / 203).
+pub fn appcontainer_local_appdata_path(sid: PSID) -> Result<PathBuf> {
+    let mut sid_str = PWSTR::null();
+    unsafe { ConvertSidToStringSidW(sid, &mut sid_str) }
+        .map_err(|e| SafeBoxError::win32("ConvertSidToStringSidW", e))?;
+    let _sid_guard = LocalFreeGuard(HLOCAL(sid_str.0.cast()));
+
+    let folder_ptr = unsafe { GetAppContainerFolderPath(PCWSTR(sid_str.0)) }
+        .map_err(|e| SafeBoxError::win32("GetAppContainerFolderPath", e))?;
+    let _folder_guard = CoTaskMemGuard(folder_ptr.0.cast());
+
+    let mut len = 0usize;
+    while unsafe { *folder_ptr.0.add(len) } != 0 {
+        len += 1;
+    }
+    let slice = unsafe { std::slice::from_raw_parts(folder_ptr.0, len) };
+    Ok(PathBuf::from(std::ffi::OsString::from_wide(slice)))
 }

@@ -20,7 +20,9 @@ use windows::Win32::System::Threading::{
 };
 use windows::core::{PCWSTR, PWSTR};
 
-use crate::appcontainer::{OwnedHandle, derive_sid, system_windows_dir, try_to_wide_null};
+use crate::appcontainer::{
+    OwnedHandle, appcontainer_local_appdata_path, derive_sid, system_windows_dir, try_to_wide_null,
+};
 use crate::error::{Result, SafeBoxError};
 use crate::job::JobObject;
 use crate::storage::{ContainerMeta, ensure_no_reparse_points, validate_meta};
@@ -205,16 +207,24 @@ fn format_cmdline(exe: &std::path::Path, args: &[String]) -> String {
 
 /// Builds a minimal, sorted Unicode environment block (`KEY=VALUE\0...\0`) so host secrets and
 /// user-profile paths never leak into the untrusted AppContainer process.
-fn build_sanitized_environment(container_dir: &Path) -> Result<Vec<u16>> {
+fn build_sanitized_environment(
+    container_dir: &Path,
+    app_container_sid: windows::Win32::Security::PSID,
+) -> Result<Vec<u16>> {
     let win_dir = system_windows_dir()?;
     let win_str = win_dir.to_string_lossy();
     let sys32 = win_dir.join("System32");
     let sys32_str = sys32.to_string_lossy();
     let comspec = sys32.join("cmd.exe");
     let container_str = container_dir.to_string_lossy();
+    let ac_local_appdata = appcontainer_local_appdata_path(app_container_sid)?;
 
     let mut vars: Vec<(&str, String)> = vec![
         ("ComSpec", comspec.to_string_lossy().into_owned()),
+        (
+            "LOCALAPPDATA",
+            ac_local_appdata.to_string_lossy().into_owned(),
+        ),
         ("PATH", format!("{sys32_str};{win_str}")),
         ("PATHEXT", ".COM;.EXE;.BAT;.CMD".to_string()),
         ("SystemRoot", win_str.clone().into_owned()),
@@ -369,7 +379,7 @@ pub fn launch_container(meta: &ContainerMeta, opts: &LaunchOptions) -> Result<Ru
     let exe_w = try_to_wide_null(&exe_path)?;
     let mut cmd_w = try_to_wide_null(format_cmdline(&exe_path, &opts.args))?;
     let cwd_w = try_to_wide_null(&container_dir)?;
-    let env_block = build_sanitized_environment(&container_dir)?;
+    let env_block = build_sanitized_environment(&container_dir, sid.as_psid())?;
 
     let mut pi = PROCESS_INFORMATION::default();
     if is_current_process_elevated()? {
