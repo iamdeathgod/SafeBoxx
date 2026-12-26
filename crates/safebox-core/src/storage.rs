@@ -1191,10 +1191,16 @@ pub fn export_container_file(id: &str, rel_path: &str, dest_file: &Path) -> Resu
             dest_file.display()
         )));
     }
-    if is_reparse_point(dest_file)? {
-        return Err(SafeBoxError::ReparsePointRejected(
-            dest_file.display().to_string(),
-        ));
+    if dest_file.exists() || is_reparse_point(dest_file).unwrap_or(false) {
+        return Err(SafeBoxError::InvalidPath(format!(
+            "destination already exists: {}",
+            dest_file.display()
+        )));
+    }
+    if let Some(parent) = dest_file.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        ensure_ancestors_no_reparse_points(parent)?;
     }
 
     let mut budget = CopyBudget::new();
