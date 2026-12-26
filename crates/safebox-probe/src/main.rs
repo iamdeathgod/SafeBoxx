@@ -139,14 +139,24 @@ fn main() -> ExitCode {
     }
 
     // 4. Spawn a detached child process that sleeps for 300s (do NOT inherit stdout/stderr).
+    // Note: use a file inside the writable container folder instead of `Stdio::null()`, because
+    // some Windows builds deny AppContainer access to the `NUL` device.
     let exe = env::current_exe().expect("current_exe");
-    match Command::new(exe)
-        .arg("--sleep-child")
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()
-    {
+    let child_log = env::current_dir()
+        .unwrap_or_else(|_| PathBuf::from("."))
+        .join("child_stdio.log");
+    let mut cmd = Command::new(exe);
+    cmd.arg("--sleep-child");
+    if let (Ok(cin), Ok(cout), Ok(cerr)) = (
+        fs::File::create(&child_log),
+        fs::File::create(&child_log),
+        fs::File::create(&child_log),
+    ) {
+        cmd.stdin(Stdio::from(cin))
+            .stdout(Stdio::from(cout))
+            .stderr(Stdio::from(cerr));
+    }
+    match cmd.spawn() {
         Ok(child) => {
             let pid = child.id();
             let pid_file = env::current_dir()
