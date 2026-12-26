@@ -2411,7 +2411,7 @@ checksum = "cf54715a573b99ac80df0bc206da022bcd442c974952c7b9720069370852e21f"
 
 [[package]]
 name = "safebox-cli"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "clap",
  "safebox-core",
@@ -2420,7 +2420,7 @@ dependencies = [
 
 [[package]]
 name = "safebox-core"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "serde",
  "serde_json",
@@ -2431,7 +2431,7 @@ dependencies = [
 
 [[package]]
 name = "safebox-gui"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "eframe",
  "rfd",
@@ -2441,7 +2441,7 @@ dependencies = [
 
 [[package]]
 name = "safebox-probe"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "windows 0.101.0",
 ]
