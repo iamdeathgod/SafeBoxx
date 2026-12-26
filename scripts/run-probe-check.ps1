@@ -36,9 +36,8 @@ if ($ExpectElevated -eq "false" -and $isAdmin) {
 $env:SAFEBOX_CANARY_SECRET = "CI_TOP_SECRET_CANARY"
 
 $suffix = [Guid]::NewGuid().ToString("N")
-$docsDir = [Environment]::GetFolderPath([Environment+SpecialFolder]::MyDocuments)
-if (-not $docsDir -or -not (Test-Path $docsDir)) {
-    $docsDir = Join-Path $env:USERPROFILE "Documents"
+$docsDir = Join-Path $env:USERPROFILE "Documents"
+if (-not (Test-Path $docsDir)) {
     New-Item -ItemType Directory -Path $docsDir -Force | Out-Null
 }
 $canary = Join-Path $docsDir "safebox_ci_canary_$suffix.txt"

@@ -97,6 +97,21 @@ jobs:
           $exitFile = Join-Path $stage "out\exit.txt"
           $code = 1
           try {
+            $id = [Security.Principal.WindowsIdentity]::GetCurrent()
+            $profileRoot = (Get-ItemProperty -Path "HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion\ProfileList\$($id.User.Value)" -Name ProfileImagePath).ProfileImagePath
+            $env:USERPROFILE = $profileRoot
+            $env:HOMEDRIVE = Split-Path -Qualifier $profileRoot
+            $env:HOMEPATH = $profileRoot.Substring($env:HOMEDRIVE.Length)
+            $env:USERNAME = $id.Name.Split('\')[-1]
+            $env:LOCALAPPDATA = Join-Path $profileRoot "AppData\Local"
+            $env:APPDATA = Join-Path $profileRoot "AppData\Roaming"
+            $env:TEMP = Join-Path $env:LOCALAPPDATA "Temp"
+            $env:TMP = $env:TEMP
+            foreach ($dir in @($env:LOCALAPPDATA, $env:APPDATA, $env:TEMP, (Join-Path $profileRoot "Documents"))) {
+              if (-not (Test-Path $dir)) {
+                New-Item -ItemType Directory -Path $dir -Force | Out-Null
+              }
+            }
             & (Join-Path $stage "run-probe-check.ps1") `
               -CliPath (Join-Path $stage "safebox-cli.exe") `
               -ProbePath (Join-Path $stage "safebox-probe.exe") `
