@@ -1,0 +1,91 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  windows:
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+
+      - name: Check formatting
+        run: cargo fmt --all -- --check
+
+      - name: Clippy
+        run: cargo clippy --workspace --all-targets -- -D warnings
+
+      - name: Build probe binary (debug)
+        run: cargo build -p safebox-probe
+
+      - name: Run unit and integration tests
+        run: cargo test --workspace
+
+      - name: Build release binaries
+        run: cargo build --workspace --release
+
+      - name: Run AppContainer isolation probe
+        shell: pwsh
+        run: |
+          $cli = ".\target\release\safebox-cli.exe"
+          $probe = ".\target\release\safebox-probe.exe"
+
+          $canary = Join-Path $env:USERPROFILE "Documents\safebox_ci_canary.txt"
+          $outside = Join-Path $env:TEMP "safebox_ci_escape.txt"
+          "CI CANARY" | Set-Content -Path $canary -Encoding UTF8
+          if (Test-Path $outside) { Remove-Item $outside -Force }
+
+          $listener = [System.Net.Sockets.TcpListener]::new([System.Net.IPAddress]::Loopback, 0)
+          $listener.Start()
+          $port = $listener.LocalEndpoint.Port
+
+          try {
+            $importOut = & $cli import $probe
+            if ($LASTEXITCODE -ne 0) { throw "import failed" }
+            $id = (($importOut | Where-Object { $_ -match "^\s*id:\s+(\S+)" } | Select-Object -First 1) -replace "^\s*id:\s+", "").Trim()
+            $folder = (($importOut | Where-Object { $_ -match "^\s*folder:\s+(.+)" } | Select-Object -First 1) -replace "^\s*folder:\s+", "").Trim()
+
+            $runOut = & $cli run $id --capture -- $canary $outside "127.0.0.1:$port"
+            Write-Host ($runOut -join "`n")
+            if ($LASTEXITCODE -ne 0) { throw "run failed" }
+
+            $joined = $runOut -join "`n"
+            foreach ($expected in @(
+              "app_container=true, elevated=false, integrity=0x1000, admin=false",
+              "SELF_WRITE: OK",
+              "TEST_READ_DOCS: BLOCKED",
+              "TEST_WRITE_OUTSIDE: BLOCKED",
+              "TEST_NETWORK: BLOCKED"
+            )) {
+              if (-not $joined.Contains($expected)) {
+                throw "Missing expected output: $expected"
+              }
+            }
+
+            if ($listener.Pending()) { throw "TCP listener unexpectedly received a connection" }
+            if (Test-Path $outside) { throw "Outside file was unexpectedly created" }
+
+            $childPidFile = Join-Path $folder "child.pid"
+            if (-not (Test-Path $childPidFile)) { throw "child.pid missing" }
+            $childPid = [int](Get-Content $childPidFile -Raw).Trim()
+            Start-Sleep -Milliseconds 300
+            if ($null -ne (Get-Process -Id $childPid -ErrorAction SilentlyContinue)) {
+              throw "Child process $childPid survived Job Object close"
+            }
+
+            & $cli delete $id
+            if ($LASTEXITCODE -ne 0) { throw "delete failed" }
+            if (Test-Path $folder) { throw "Container folder still exists after delete" }
+          } finally {
+            $listener.Stop()
+            if (Test-Path $canary) { Remove-Item $canary -Force }
+            if (Test-Path $outside) { Remove-Item $outside -Force }
+          }

@@ -1,0 +1,18 @@
+name: Feature request
+description: Suggest a small improvement or feature for SafeBox
+title: "[Feature]: "
+labels: ["enhancement"]
+body:
+  - type: textarea
+    id: problem
+    attributes:
+      label: Problem or use case
+    validations:
+      required: true
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Proposed change
+      description: Keep SafeBox simple and driver-free where possible.
+    validations:
+      required: true

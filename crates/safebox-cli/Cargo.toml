@@ -1,0 +1,12 @@
+[package]
+name = "safebox-cli"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+clap.workspace = true
+safebox-core = { path = "../safebox-core" }
+
+[dev-dependencies]
+uuid.workspace = true

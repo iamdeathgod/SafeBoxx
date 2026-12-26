@@ -1,0 +1,44 @@
+name: Bug report
+description: Report a bug or crash in SafeBox (do not post security vulnerabilities here)
+title: "[Bug]: "
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: >
+        For security vulnerabilities (isolation escapes, ACL issues, symlink/junction bugs),
+        please use **GitHub Security Advisories** instead of a public issue.
+  - type: textarea
+    id: description
+    attributes:
+      label: What happened?
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: Steps to reproduce
+    validations:
+      required: true
+  - type: input
+    id: windows
+    attributes:
+      label: Windows version
+      placeholder: e.g. Windows 11 24H2
+    validations:
+      required: true
+  - type: dropdown
+    id: elevation
+    attributes:
+      label: Was SafeBox run elevated (as Administrator)?
+      options:
+        - Standard user (not elevated)
+        - Elevated / Administrator
+        - Not sure
+    validations:
+      required: true
+  - type: input
+    id: gpu
+    attributes:
+      label: GPU / driver (if GUI issue)
+      placeholder: e.g. Intel UHD Graphics 620

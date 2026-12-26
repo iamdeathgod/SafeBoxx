@@ -1,0 +1,21 @@
+[package]
+name = "safebox-gui"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+eframe = { workspace = true, default-features = false, features = [
+    "accesskit",
+    "clipboard",
+    "default_fonts",
+    "glow",
+    "links",
+    "system_fonts",
+] }
+safebox-core = { path = "../safebox-core" }
+rfd.workspace = true
+
+[dependencies.windows]
+workspace = true
+features = ["Win32_UI_WindowsAndMessaging"]
