@@ -70,18 +70,63 @@ fn meta_file(id: &str) -> Result<PathBuf> {
 }
 
 fn is_safe_id(id: &str) -> bool {
-    !id.is_empty() && id.chars().all(|c| c.is_ascii_hexdigit())
+    id.len() == 32 && id.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+}
+
+pub fn expected_profile_name(id: &str) -> String {
+    format!("SafeBox.{id}")
+}
+
+/// Validates container metadata invariants so tampered JSON cannot redirect SafeBox to a
+/// different container folder, AppContainer profile SID, or executable path.
+pub fn validate_meta(meta: &ContainerMeta, expected_id: Option<&str>) -> Result<()> {
+    if !is_safe_id(&meta.id) {
+        return Err(SafeBoxError::InvalidPath(format!(
+            "invalid container id: {}",
+            meta.id
+        )));
+    }
+    if let Some(eid) = expected_id
+        && meta.id != eid
+    {
+        return Err(SafeBoxError::IsolationFailed(format!(
+            "metadata id '{}' does not match expected container id '{eid}'",
+            meta.id
+        )));
+    }
+    let expected_profile = expected_profile_name(&meta.id);
+    if meta.profile_name != expected_profile {
+        return Err(SafeBoxError::IsolationFailed(format!(
+            "metadata profile_name '{}' does not match expected '{expected_profile}'",
+            meta.profile_name
+        )));
+    }
+    if meta.name.contains('\0')
+        || meta.args.contains('\0')
+        || meta.entry_exe.contains('\0')
+        || meta.profile_name.contains('\0')
+    {
+        return Err(SafeBoxError::InvalidPath(
+            "metadata field contains an embedded NUL character".into(),
+        ));
+    }
+    validate_relative_safe_path(Path::new(&meta.entry_exe))?;
+    Ok(())
 }
 
 fn is_reserved_windows_name(component: &str) -> bool {
     let base = component.split('.').next().unwrap_or(component);
-    let upper = base.to_ascii_uppercase();
+    let trimmed = base.trim_end_matches(' ');
+    let upper = trimmed.to_ascii_uppercase();
     matches!(
         upper.as_str(),
         "CON"
             | "PRN"
             | "AUX"
             | "NUL"
+            | "CONIN$"
+            | "CONOUT$"
+            | "CLOCK$"
             | "COM1"
             | "COM2"
             | "COM3"
@@ -107,6 +152,11 @@ fn validate_relative_safe_path(rel: &Path) -> Result<()> {
     if rel.as_os_str().is_empty() {
         return Err(SafeBoxError::InvalidPath(
             "entry executable path must not be empty".into(),
+        ));
+    }
+    if rel.to_string_lossy().contains('\0') {
+        return Err(SafeBoxError::InvalidPath(
+            "entry executable path contains an embedded NUL character".into(),
         ));
     }
     if rel.is_absolute() {
@@ -527,6 +577,7 @@ pub fn import_app(source: &Path, preferred_entry: Option<&str>) -> Result<Contai
 }
 
 pub fn save_meta(meta: &ContainerMeta) -> Result<()> {
+    validate_meta(meta, None)?;
     let path = meta_file(&meta.id)?;
     let bytes = serde_json::to_vec_pretty(meta)?;
     fs::write(path, bytes)?;
@@ -539,7 +590,9 @@ pub fn load_meta(id: &str) -> Result<ContainerMeta> {
         return Err(SafeBoxError::ContainerNotFound(id.to_string()));
     }
     let bytes = fs::read(path)?;
-    Ok(serde_json::from_slice(&bytes)?)
+    let meta: ContainerMeta = serde_json::from_slice(&bytes)?;
+    validate_meta(&meta, Some(id))?;
+    Ok(meta)
 }
 
 pub fn list_containers() -> Result<Vec<ContainerMeta>> {
@@ -552,8 +605,11 @@ pub fn list_containers() -> Result<Vec<ContainerMeta>> {
         let entry = entry?;
         let path = entry.path();
         if path.extension().and_then(|e| e.to_str()) == Some("json") {
+            let expected_id = path.file_stem().and_then(|s| s.to_str());
             let bytes = fs::read(&path)?;
-            if let Ok(meta) = serde_json::from_slice::<ContainerMeta>(&bytes) {
+            if let Ok(meta) = serde_json::from_slice::<ContainerMeta>(&bytes)
+                && validate_meta(&meta, expected_id).is_ok()
+            {
                 items.push(meta);
             }
         }
@@ -605,17 +661,51 @@ mod tests {
         assert!(validate_relative_safe_path(Path::new(r"sub\..\..\evil.exe")).is_err());
         assert!(validate_relative_safe_path(Path::new(r"C:\Windows\cmd.exe")).is_err());
         assert!(validate_relative_safe_path(Path::new("app.exe:stream")).is_err());
+        assert!(validate_relative_safe_path(Path::new("app\0.exe")).is_err());
         assert!(validate_relative_safe_path(Path::new("CON")).is_err());
+        assert!(validate_relative_safe_path(Path::new("CON .exe")).is_err());
+        assert!(validate_relative_safe_path(Path::new("CONIN$")).is_err());
         assert!(validate_relative_safe_path(Path::new("nul.exe")).is_err());
         assert!(validate_relative_safe_path(Path::new(r"sub\COM1.txt")).is_err());
     }
 
     #[test]
     fn validates_safe_ids() {
-        assert!(is_safe_id("0123456789abcdef"));
+        assert!(is_safe_id("0123456789abcdef0123456789abcdef"));
         assert!(!is_safe_id(""));
+        assert!(!is_safe_id("0123456789abcdef"));
+        assert!(!is_safe_id("0123456789ABCDEF0123456789ABCDEF"));
         assert!(!is_safe_id("../foo"));
         assert!(!is_safe_id("abc-def"));
+    }
+
+    #[test]
+    fn validates_meta_invariants() {
+        let id = "0123456789abcdef0123456789abcdef";
+        let valid = ContainerMeta {
+            id: id.to_string(),
+            name: "app.exe".to_string(),
+            profile_name: expected_profile_name(id),
+            entry_exe: "app.exe".to_string(),
+            source_path: r"C:\Temp\app.exe".to_string(),
+            args: String::new(),
+        };
+        assert!(validate_meta(&valid, Some(id)).is_ok());
+
+        let other_id = "fedcba9876543210fedcba9876543210";
+        assert!(validate_meta(&valid, Some(other_id)).is_err());
+
+        let mut wrong_profile = valid.clone();
+        wrong_profile.profile_name = "Microsoft.Windows.OtherApp".to_string();
+        assert!(validate_meta(&wrong_profile, Some(id)).is_err());
+
+        let mut nul_args = valid.clone();
+        nul_args.args = "ok\0evil".to_string();
+        assert!(validate_meta(&nul_args, Some(id)).is_err());
+
+        let mut bad_exe = valid;
+        bad_exe.entry_exe = r"..\evil.exe".to_string();
+        assert!(validate_meta(&bad_exe, Some(id)).is_err());
     }
 
     #[test]

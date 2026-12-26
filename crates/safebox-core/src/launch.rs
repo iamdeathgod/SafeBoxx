@@ -1,6 +1,8 @@
 use std::ffi::c_void;
 use std::io::Read;
+use std::os::windows::ffi::OsStrExt;
 use std::os::windows::io::FromRawHandle;
+use std::path::Path;
 
 use windows::Win32::Foundation::{
     HANDLE, HANDLE_FLAG_INHERIT, SetHandleInformation, WAIT_OBJECT_0,
@@ -8,27 +10,38 @@ use windows::Win32::Foundation::{
 use windows::Win32::Security::{SECURITY_ATTRIBUTES, SECURITY_CAPABILITIES};
 use windows::Win32::System::Pipes::CreatePipe;
 use windows::Win32::System::Threading::{
-    CREATE_NEW_CONSOLE, CREATE_SUSPENDED, CreateProcessAsUserW, CreateProcessW, DETACHED_PROCESS,
-    DeleteProcThreadAttributeList, EXTENDED_STARTUPINFO_PRESENT, GetExitCodeProcess,
-    InitializeProcThreadAttributeList, LPPROC_THREAD_ATTRIBUTE_LIST,
+    CREATE_NEW_CONSOLE, CREATE_SUSPENDED, CREATE_UNICODE_ENVIRONMENT, CreateProcessAsUserW,
+    CreateProcessW, DETACHED_PROCESS, DeleteProcThreadAttributeList, EXTENDED_STARTUPINFO_PRESENT,
+    GetExitCodeProcess, InitializeProcThreadAttributeList, LPPROC_THREAD_ATTRIBUTE_LIST,
     PROC_THREAD_ATTRIBUTE_HANDLE_LIST, PROC_THREAD_ATTRIBUTE_JOB_LIST,
-    PROC_THREAD_ATTRIBUTE_SECURITY_CAPABILITIES, PROCESS_INFORMATION, ResumeThread,
-    STARTF_USESTDHANDLES, STARTUPINFOEXW, TerminateProcess, UpdateProcThreadAttribute,
-    WaitForSingleObject,
+    PROC_THREAD_ATTRIBUTE_MITIGATION_POLICY, PROC_THREAD_ATTRIBUTE_SECURITY_CAPABILITIES,
+    PROCESS_INFORMATION, ResumeThread, STARTF_USESTDHANDLES, STARTUPINFOEXW, TerminateProcess,
+    UpdateProcThreadAttribute, WaitForSingleObject,
 };
 use windows::core::{PCWSTR, PWSTR};
 
-use crate::appcontainer::{OwnedHandle, derive_sid, to_wide_null};
+use crate::appcontainer::{OwnedHandle, derive_sid, system_windows_dir, try_to_wide_null};
 use crate::error::{Result, SafeBoxError};
 use crate::job::JobObject;
-use crate::storage::{ContainerMeta, ensure_no_reparse_points};
+use crate::storage::{ContainerMeta, ensure_no_reparse_points, validate_meta};
 use crate::token::{
     TokenStatus, create_non_admin_token, is_current_process_elevated, verify_isolated_token,
 };
 
-/// RAII wrapper for a PROC_THREAD_ATTRIBUTE_LIST buffer.
+// Standard Win32 mitigation policy flags from winbase.h / processthreadsapi.h (all supported on
+// Windows 10 1703+ and Windows 11).
+const PROCESS_CREATION_MITIGATION_POLICY_HEAP_TERMINATE_ALWAYS_ON: u64 = 0x0000_0001u64 << 12;
+const PROCESS_CREATION_MITIGATION_POLICY_EXTENSION_POINT_DISABLE_ALWAYS_ON: u64 =
+    0x0000_0001u64 << 32;
+const PROCESS_CREATION_MITIGATION_POLICY_IMAGE_LOAD_NO_REMOTE_ALWAYS_ON: u64 = 0x0000_0001u64 << 52;
+
+const BASELINE_MITIGATION_POLICY: u64 = PROCESS_CREATION_MITIGATION_POLICY_HEAP_TERMINATE_ALWAYS_ON
+    | PROCESS_CREATION_MITIGATION_POLICY_EXTENSION_POINT_DISABLE_ALWAYS_ON
+    | PROCESS_CREATION_MITIGATION_POLICY_IMAGE_LOAD_NO_REMOTE_ALWAYS_ON;
+
+/// RAII wrapper for a PROC_THREAD_ATTRIBUTE_LIST buffer (8-byte aligned).
 struct ProcThreadAttrList {
-    buffer: Vec<u8>,
+    buffer: Vec<u64>,
     initialized: bool,
 }
 
@@ -43,7 +56,8 @@ impl ProcThreadAttrList {
             ));
         }
 
-        let mut buffer = vec![0u8; size];
+        let words = size.div_ceil(std::mem::size_of::<u64>());
+        let mut buffer = vec![0u64; words];
         let ptr = LPPROC_THREAD_ATTRIBUTE_LIST(buffer.as_mut_ptr().cast());
         unsafe {
             InitializeProcThreadAttributeList(Some(ptr), attribute_count, Some(0), &mut size)
@@ -189,10 +203,57 @@ fn format_cmdline(exe: &std::path::Path, args: &[String]) -> String {
     cmd
 }
 
+/// Builds a minimal, sorted Unicode environment block (`KEY=VALUE\0...\0`) so host secrets and
+/// user-profile paths never leak into the untrusted AppContainer process.
+fn build_sanitized_environment(container_dir: &Path) -> Result<Vec<u16>> {
+    let win_dir = system_windows_dir()?;
+    let win_str = win_dir.to_string_lossy();
+    let sys32 = win_dir.join("System32");
+    let sys32_str = sys32.to_string_lossy();
+    let comspec = sys32.join("cmd.exe");
+    let container_str = container_dir.to_string_lossy();
+
+    let mut vars: Vec<(&str, String)> = vec![
+        ("ComSpec", comspec.to_string_lossy().into_owned()),
+        ("PATH", format!("{sys32_str};{win_str}")),
+        ("PATHEXT", ".COM;.EXE;.BAT;.CMD".to_string()),
+        ("SystemRoot", win_str.clone().into_owned()),
+        ("TEMP", container_str.clone().into_owned()),
+        ("TMP", container_str.into_owned()),
+        ("WINDIR", win_str.into_owned()),
+    ];
+
+    if let Some(drive) = win_dir.to_string_lossy().get(..2)
+        && drive.as_bytes().get(1) == Some(&b':')
+    {
+        vars.push(("SystemDrive", drive.to_string()));
+    }
+
+    // Windows requires Unicode environment blocks passed to CreateProcess* to be sorted
+    // case-insensitively by variable name.
+    vars.sort_by_key(|(k, _)| k.to_ascii_uppercase());
+
+    let mut block = Vec::new();
+    for (key, value) in vars {
+        if key.contains('\0') || value.contains('\0') {
+            return Err(SafeBoxError::InvalidPath(
+                "environment entry contains an embedded NUL character".into(),
+            ));
+        }
+        block.extend(key.encode_utf16());
+        block.push(b'=' as u16);
+        block.extend(std::ffi::OsStr::new(&value).encode_wide());
+        block.push(0);
+    }
+    block.push(0);
+    Ok(block)
+}
+
 /// Launches the container's executable inside its zero-capability AppContainer and Job Object.
 /// Fail-closed: if ANY isolation step fails, the target process is terminated (or never created)
 /// and an error is returned.
 pub fn launch_container(meta: &ContainerMeta, opts: &LaunchOptions) -> Result<RunningProcess> {
+    validate_meta(meta, None)?;
     let container_dir = meta.folder_path()?;
     let exe_path = meta.exe_path()?;
 
@@ -215,7 +276,7 @@ pub fn launch_container(meta: &ContainerMeta, opts: &LaunchOptions) -> Result<Ru
     // 1. Derive AppContainer SID (must correspond to the container's dedicated profile).
     let sid = derive_sid(&meta.profile_name)?;
 
-    // 2. Create Job Object with KILL_ON_JOB_CLOSE before spawning the process.
+    // 2. Create Job Object with KILL_ON_JOB_CLOSE, resource caps, and UI restrictions before spawn.
     let job = JobObject::new_kill_on_close()?;
 
     // 3. Configure SECURITY_CAPABILITIES with ZERO capabilities (no network, no private docs, etc.).
@@ -231,10 +292,11 @@ pub fn launch_container(meta: &ContainerMeta, opts: &LaunchOptions) -> Result<Ru
     let mut write_pipe: Option<OwnedHandle> = None;
     let mut inherit_handles_list: [HANDLE; 1] = [HANDLE::default()];
     let job_handles_list: [HANDLE; 1] = [job.raw_handle()];
+    let mitigation_policy: u64 = BASELINE_MITIGATION_POLICY;
 
-    // Always attach both SECURITY_CAPABILITIES and JOB_LIST atomically at process creation time
-    // (eliminating the race window before AssignProcessToJobObject).
-    let attr_count = if opts.capture_output { 3 } else { 2 };
+    // Attach SECURITY_CAPABILITIES, JOB_LIST, and MITIGATION_POLICY atomically at process creation
+    // time (eliminating race windows before the child runs its first instruction).
+    let attr_count = if opts.capture_output { 4 } else { 3 };
     let mut attr_list = ProcThreadAttrList::new(attr_count)?;
 
     attr_list.update(
@@ -246,6 +308,11 @@ pub fn launch_container(meta: &ContainerMeta, opts: &LaunchOptions) -> Result<Ru
         PROC_THREAD_ATTRIBUTE_JOB_LIST as usize,
         job_handles_list.as_ptr().cast(),
         std::mem::size_of_val(&job_handles_list),
+    )?;
+    attr_list.update(
+        PROC_THREAD_ATTRIBUTE_MITIGATION_POLICY as usize,
+        (&mitigation_policy as *const u64).cast(),
+        std::mem::size_of::<u64>(),
     )?;
 
     if opts.capture_output {
@@ -276,13 +343,14 @@ pub fn launch_container(meta: &ContainerMeta, opts: &LaunchOptions) -> Result<Ru
         write_pipe = Some(w_guard);
     }
 
-    let mut desktop_w = to_wide_null("winsta0\\default");
+    let mut desktop_w = try_to_wide_null("winsta0\\default")?;
     let mut startup = STARTUPINFOEXW::default();
     startup.StartupInfo.cb = std::mem::size_of::<STARTUPINFOEXW>() as u32;
     startup.StartupInfo.lpDesktop = PWSTR(desktop_w.as_mut_ptr());
     startup.lpAttributeList = attr_list.as_ptr();
 
-    let mut creation_flags = EXTENDED_STARTUPINFO_PRESENT | CREATE_SUSPENDED;
+    let mut creation_flags =
+        EXTENDED_STARTUPINFO_PRESENT | CREATE_SUSPENDED | CREATE_UNICODE_ENVIRONMENT;
     let inherit_handles = if opts.capture_output {
         // Use DETACHED_PROCESS (not CREATE_NO_WINDOW): CREATE_NO_WINDOW triggers 0xC0000142
         // (STATUS_DLL_INIT_FAILED) when paired with a restricted LUA_TOKEN + AppContainer.
@@ -298,9 +366,10 @@ pub fn launch_container(meta: &ContainerMeta, opts: &LaunchOptions) -> Result<Ru
         false
     };
 
-    let exe_w = to_wide_null(&exe_path);
-    let mut cmd_w = to_wide_null(format_cmdline(&exe_path, &opts.args));
-    let cwd_w = to_wide_null(&container_dir);
+    let exe_w = try_to_wide_null(&exe_path)?;
+    let mut cmd_w = try_to_wide_null(format_cmdline(&exe_path, &opts.args))?;
+    let cwd_w = try_to_wide_null(&container_dir)?;
+    let env_block = build_sanitized_environment(&container_dir)?;
 
     let mut pi = PROCESS_INFORMATION::default();
     if is_current_process_elevated()? {
@@ -316,7 +385,7 @@ pub fn launch_container(meta: &ContainerMeta, opts: &LaunchOptions) -> Result<Ru
                 None,
                 inherit_handles,
                 creation_flags,
-                None,
+                Some(env_block.as_ptr().cast()),
                 PCWSTR(cwd_w.as_ptr()),
                 &startup.StartupInfo,
                 &mut pi,
@@ -332,7 +401,7 @@ pub fn launch_container(meta: &ContainerMeta, opts: &LaunchOptions) -> Result<Ru
                 None,
                 inherit_handles,
                 creation_flags,
-                None,
+                Some(env_block.as_ptr().cast()),
                 PCWSTR(cwd_w.as_ptr()),
                 &startup.StartupInfo,
                 &mut pi,
@@ -358,8 +427,9 @@ pub fn launch_container(meta: &ContainerMeta, opts: &LaunchOptions) -> Result<Ru
         ));
     }
 
-    // 5. Verify child token is AppContainer, Low integrity, non-elevated, non-admin.
-    let token_status = verify_isolated_token(guard.process.raw())?;
+    // 5. Verify child token is AppContainer, matches container SID, has zero capabilities,
+    //    is Low integrity, non-elevated, non-admin, and has no dangerous privileges enabled.
+    let token_status = verify_isolated_token(guard.process.raw(), sid.as_psid())?;
 
     // 6. Only now resume the main thread.
     let suspend_count = unsafe { ResumeThread(guard.thread.raw()) };
@@ -369,11 +439,8 @@ pub fn launch_container(meta: &ContainerMeta, opts: &LaunchOptions) -> Result<Ru
     }
 
     let (process, thread) = guard.disarm();
-    let stdout_reader = read_pipe.map(|h| {
-        let raw = h.raw().0;
-        std::mem::forget(h);
-        unsafe { std::fs::File::from_raw_handle(raw) }
-    });
+    let stdout_reader =
+        read_pipe.map(|h| unsafe { std::fs::File::from_raw_handle(h.into_raw().0) });
 
     Ok(RunningProcess {
         pid: pi.dwProcessId,
