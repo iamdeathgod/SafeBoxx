@@ -30,7 +30,7 @@ use crate::error::{Result, SafeBoxError};
 use crate::job::JobObject;
 use crate::storage::{
     ContainerLock, ContainerMeta, ContainerMode, ensure_ancestors_no_reparse_points,
-    ensure_no_reparse_points, validate_in_place_source, validate_meta,
+    ensure_no_reparse_points, is_reparse_point, validate_in_place_source, validate_meta,
 };
 use crate::token::{
     SE_GROUP_ENABLED, TokenStatus, create_non_admin_token, internet_client_capability_sid,
@@ -407,6 +407,32 @@ fn format_cmdline(exe: &std::path::Path, args: &[String]) -> String {
     cmd
 }
 
+/// Ensures the AppContainer profile's `Temp` directory exists without following any symlink or
+/// junction, since Windows `CreateProcess*` with `SECURITY_CAPABILITIES` unconditionally redirects
+/// `TEMP`/`TMP` to `<AppContainerFolderPath>\Temp` and `CreateAppContainerProfile` does not always
+/// pre-create `Temp`.
+fn ensure_appcontainer_temp_dir(ac_local_appdata: &Path) -> Result<std::path::PathBuf> {
+    let ac_temp = ac_local_appdata.join("Temp");
+    let abs = std::path::absolute(&ac_temp).unwrap_or_else(|_| ac_temp.clone());
+    let mut cur = std::path::PathBuf::new();
+    for comp in abs.components() {
+        cur.push(comp);
+        if matches!(comp, std::path::Component::Normal(_)) {
+            match is_reparse_point(&cur) {
+                Ok(true) => {
+                    return Err(SafeBoxError::ReparsePointRejected(
+                        cur.display().to_string(),
+                    ));
+                }
+                Ok(false) => {}
+                Err(_) if !cur.exists() => std::fs::create_dir(&cur)?,
+                Err(e) => return Err(e),
+            }
+        }
+    }
+    Ok(ac_temp)
+}
+
 /// Builds a minimal, sorted Unicode environment block (`KEY=VALUE\0...\0`) so host secrets and
 /// user-profile paths never leak into the untrusted AppContainer process.
 fn build_sanitized_environment(
@@ -420,6 +446,8 @@ fn build_sanitized_environment(
     let comspec = sys32.join("cmd.exe");
     let container_str = container_dir.to_string_lossy();
     let ac_local_appdata = appcontainer_local_appdata_path(app_container_sid)?;
+    let ac_temp = ensure_appcontainer_temp_dir(&ac_local_appdata)?;
+    let ac_temp_str = ac_temp.to_string_lossy().into_owned();
 
     let mut vars: Vec<(&str, String)> = vec![
         ("ComSpec", comspec.to_string_lossy().into_owned()),
@@ -429,9 +457,10 @@ fn build_sanitized_environment(
         ),
         ("PATH", format!("{sys32_str};{win_str}")),
         ("PATHEXT", ".COM;.EXE;.BAT;.CMD".to_string()),
+        ("SAFEBOX_SCRATCH", container_str.into_owned()),
         ("SystemRoot", win_str.clone().into_owned()),
-        ("TEMP", container_str.clone().into_owned()),
-        ("TMP", container_str.into_owned()),
+        ("TEMP", ac_temp_str.clone()),
+        ("TMP", ac_temp_str),
         ("WINDIR", win_str.into_owned()),
     ];
 

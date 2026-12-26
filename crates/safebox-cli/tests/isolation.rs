@@ -754,6 +754,7 @@ fn in_place_read_only_launches_blocks_writes_and_revokes_acl() {
     for expected in [
         "app_container=true, elevated=false, integrity=0x1000, admin=false",
         "SELF_WRITE: FAIL",
+        "TEST_TEMP_WRITE: OK",
         "TEST_SCRATCH_WRITE: OK",
         "TEST_READ_DOCS: BLOCKED",
         "TEST_WRITE_OUTSIDE: BLOCKED",
