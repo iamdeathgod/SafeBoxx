@@ -63,7 +63,22 @@ cargo build --workspace --release
 
 # Build the Windows installer (requires Inno Setup 6)
 ISCC.exe installer\safebox.iss
+
+# Optional: Authenticode-sign binaries and compile+sign the installer & uninstaller
+$env:WINDOWS_CERT_PASSWORD = "<certificate password>"
+.\scripts\sign-windows.ps1 `
+  -Files target\release\safebox-gui.exe, target\release\safebox-cli.exe `
+  -PfxPath path\to\codesign.pfx `
+  -IssFile installer\safebox.iss
 ```
+
+### Release code signing (GitHub Actions)
+To Authenticode-sign release builds automatically in `.github/workflows/release.yml`, configure these repository secrets:
+- `WINDOWS_CERT_PFX_BASE64`: base64-encoded `.pfx` code-signing certificate
+- `WINDOWS_CERT_PASSWORD`: password for the `.pfx` file
+- `WINDOWS_TIMESTAMP_URL` *(optional)*: RFC 3161 timestamp server URL (defaults to `http://timestamp.digicert.com`)
+
+When both required secrets are set, the workflow signs `safebox-gui.exe`, `safebox-cli.exe`, the Inno Setup uninstaller, and `SafeBox-Setup-<version>.exe`, verifies every signature with `signtool.exe verify /pa /all`, and removes the temporary certificate and PFX file afterward. If neither secret is set, releases are built unsigned with a workflow notice; if only one is set, the build fails closed.
 
 ## Usage
 
