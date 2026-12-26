@@ -1,19 +1,37 @@
-use std::fs;
+use std::fs::{self, OpenOptions};
+use std::io::{self, Read, Write};
+use std::os::windows::io::FromRawHandle;
 use std::path::{Component, Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
-use windows::Win32::Foundation::ERROR_NO_MORE_FILES;
+use windows::Win32::Foundation::{
+    ERROR_ACCESS_DENIED, ERROR_FILE_NOT_FOUND, ERROR_LOCK_VIOLATION, ERROR_NO_MORE_FILES,
+    ERROR_PATH_NOT_FOUND, ERROR_SHARING_VIOLATION, GENERIC_READ, GENERIC_WRITE,
+};
 use windows::Win32::Storage::FileSystem::{
-    DeleteFileW, FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_NORMAL, FILE_ATTRIBUTE_READONLY,
-    FILE_ATTRIBUTE_REPARSE_POINT, FindClose, FindFirstFileW, FindNextFileW, GetFileAttributesW,
-    INVALID_FILE_ATTRIBUTES, RemoveDirectoryW, SetFileAttributesW, WIN32_FIND_DATAW,
+    BY_HANDLE_FILE_INFORMATION, CreateFileW, DELETE, FILE_ATTRIBUTE_DIRECTORY,
+    FILE_ATTRIBUTE_NORMAL, FILE_ATTRIBUTE_READONLY, FILE_ATTRIBUTE_REPARSE_POINT, FILE_BASIC_INFO,
+    FILE_DISPOSITION_FLAG_DELETE, FILE_DISPOSITION_FLAG_IGNORE_READONLY_ATTRIBUTE,
+    FILE_DISPOSITION_FLAG_POSIX_SEMANTICS, FILE_DISPOSITION_INFO, FILE_DISPOSITION_INFO_EX,
+    FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_READ_ATTRIBUTES,
+    FILE_SHARE_DELETE, FILE_SHARE_NONE, FILE_SHARE_READ, FILE_SHARE_WRITE, FILE_WRITE_ATTRIBUTES,
+    FileBasicInfo, FileDispositionInfo, FileDispositionInfoEx, FindClose, FindFirstFileW,
+    FindNextFileW, GetFileAttributesW, GetFileInformationByHandle, INVALID_FILE_ATTRIBUTES,
+    OPEN_ALWAYS, OPEN_EXISTING, SetFileInformationByHandle, WIN32_FIND_DATAW,
 };
 use windows::core::PCWSTR;
 
 use crate::acl::grant_container_folder_access;
-use crate::appcontainer::{create_or_open_profile, delete_profile, to_wide_null};
+use crate::appcontainer::{
+    OwnedHandle, create_new_profile, delete_profile, sanitize_display_text, to_wide_null,
+    try_to_wide_null,
+};
 use crate::error::{Result, SafeBoxError};
+
+const MAX_COPY_DEPTH: usize = 32;
+const MAX_COPY_FILES: usize = 10_000;
+const MAX_COPY_BYTES: u64 = 2 * 1024 * 1024 * 1024;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ContainerMeta {
@@ -58,6 +76,88 @@ pub fn containers_root() -> Result<PathBuf> {
 
 pub fn meta_root() -> Result<PathBuf> {
     Ok(safebox_root()?.join("meta"))
+}
+
+pub fn locks_root() -> Result<PathBuf> {
+    Ok(safebox_root()?.join("locks"))
+}
+
+fn lock_file(id: &str) -> Result<PathBuf> {
+    if !is_safe_id(id) {
+        return Err(SafeBoxError::InvalidPath(format!(
+            "invalid container id: {id}"
+        )));
+    }
+    Ok(locks_root()?.join(format!("{id}.lock")))
+}
+
+/// Exclusive, cross-process, thread-agnostic lock for a container stored outside the container
+/// folder (`%LOCALAPPDATA%\SafeBox\locks\<id>.lock`). Automatically released by the OS kernel
+/// if the owning SafeBox process exits or crashes.
+pub struct ContainerLock {
+    _handle: OwnedHandle,
+    path: PathBuf,
+}
+
+impl ContainerLock {
+    pub fn acquire(id: &str) -> Result<Self> {
+        let l_root = locks_root()?;
+        fs::create_dir_all(&l_root)?;
+        ensure_ancestors_no_reparse_points(&l_root)?;
+
+        let path = lock_file(id)?;
+        let ext = to_extended_path(&path);
+        let path_w = try_to_wide_null(&ext)?;
+
+        let raw = unsafe {
+            CreateFileW(
+                PCWSTR(path_w.as_ptr()),
+                GENERIC_READ.0 | GENERIC_WRITE.0,
+                FILE_SHARE_NONE,
+                None,
+                OPEN_ALWAYS,
+                FILE_FLAG_OPEN_REPARSE_POINT,
+                None,
+            )
+        }
+        .map_err(|e| {
+            let code = e.code();
+            if code == ERROR_SHARING_VIOLATION.to_hresult()
+                || code == ERROR_LOCK_VIOLATION.to_hresult()
+            {
+                SafeBoxError::IsolationFailed(format!(
+                    "container '{id}' is currently in use by another SafeBox process"
+                ))
+            } else {
+                SafeBoxError::win32("CreateFileW(ContainerLock)", e)
+            }
+        })?;
+        let handle = OwnedHandle::new(raw);
+
+        let mut info = BY_HANDLE_FILE_INFORMATION::default();
+        unsafe { GetFileInformationByHandle(handle.raw(), &mut info) }
+            .map_err(|e| SafeBoxError::win32("GetFileInformationByHandle(lock)", e))?;
+        if (info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT.0) != 0 {
+            return Err(SafeBoxError::ReparsePointRejected(
+                path.display().to_string(),
+            ));
+        }
+        if (info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY.0) != 0 {
+            return Err(SafeBoxError::InvalidPath(format!(
+                "lock path is a directory: {}",
+                path.display()
+            )));
+        }
+
+        Ok(Self {
+            _handle: handle,
+            path,
+        })
+    }
+
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
 }
 
 fn meta_file(id: &str) -> Result<PathBuf> {
@@ -252,7 +352,7 @@ fn verify_direct_child_of(expected_parent: &Path, candidate: &Path) -> Result<()
 /// (symlink, junction, mount point, etc.).
 pub fn is_reparse_point(path: &Path) -> Result<bool> {
     let ext = to_extended_path(path);
-    let w = to_wide_null(&ext);
+    let w = try_to_wide_null(&ext)?;
     let attrs = unsafe { GetFileAttributesW(PCWSTR(w.as_ptr())) };
     if attrs == INVALID_FILE_ATTRIBUTES {
         return Err(SafeBoxError::InvalidPath(format!(
@@ -263,14 +363,25 @@ pub fn is_reparse_point(path: &Path) -> Result<bool> {
     Ok((attrs & FILE_ATTRIBUTE_REPARSE_POINT.0) != 0)
 }
 
-/// Checks that neither `container_dir` nor any path segment from `container_dir` to `target`
-/// is a reparse point.
-pub fn ensure_no_reparse_points(container_dir: &Path, target: &Path) -> Result<()> {
-    if is_reparse_point(container_dir)? {
-        return Err(SafeBoxError::ReparsePointRejected(
-            container_dir.display().to_string(),
-        ));
+/// Checks every directory component from the root prefix down to `dir` for reparse points.
+pub fn ensure_ancestors_no_reparse_points(dir: &Path) -> Result<()> {
+    let abs = std::path::absolute(dir).unwrap_or_else(|_| dir.to_path_buf());
+    let mut cur = PathBuf::new();
+    for comp in abs.components() {
+        cur.push(comp);
+        if matches!(comp, Component::Normal(_)) && is_reparse_point(&cur)? {
+            return Err(SafeBoxError::ReparsePointRejected(
+                cur.display().to_string(),
+            ));
+        }
     }
+    Ok(())
+}
+
+/// Checks that no ancestor directory of `container_dir`, `container_dir` itself, nor any path
+/// segment from `container_dir` to `target` is a reparse point.
+pub fn ensure_no_reparse_points(container_dir: &Path, target: &Path) -> Result<()> {
+    ensure_ancestors_no_reparse_points(container_dir)?;
     let rel = target.strip_prefix(container_dir).map_err(|_| {
         SafeBoxError::InvalidPath(format!(
             "target {} is outside container {}",
@@ -309,52 +420,153 @@ fn find_data_name(data: &WIN32_FIND_DATAW) -> String {
     String::from_utf16_lossy(&data.cFileName[..len])
 }
 
-/// Recursively deletes a file or directory WITHOUT ever following symlinks or junctions.
-pub fn remove_no_follow(path: &Path) -> Result<()> {
-    let ext = to_extended_path(path);
-    let path_w = to_wide_null(&ext);
-    let attrs = unsafe { GetFileAttributesW(PCWSTR(path_w.as_ptr())) };
-    if attrs == INVALID_FILE_ATTRIBUTES {
-        // Already removed / does not exist.
+fn open_no_follow_for_delete(
+    ext: &Path,
+) -> Result<Option<(OwnedHandle, BY_HANDLE_FILE_INFORMATION)>> {
+    let path_w = try_to_wide_null(ext)?;
+    let flags = FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS;
+    let share = FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE;
+
+    let mut raw = unsafe {
+        CreateFileW(
+            PCWSTR(path_w.as_ptr()),
+            (DELETE | FILE_READ_ATTRIBUTES | FILE_WRITE_ATTRIBUTES).0,
+            share,
+            None,
+            OPEN_EXISTING,
+            flags,
+            None,
+        )
+    };
+    if let Err(ref err) = raw {
+        let code = err.code();
+        if code == ERROR_FILE_NOT_FOUND.to_hresult() || code == ERROR_PATH_NOT_FOUND.to_hresult() {
+            return Ok(None);
+        }
+        // Fallback when caller lacks FILE_WRITE_ATTRIBUTES (FileDispositionInfoEx handles readonly).
+        if code == ERROR_ACCESS_DENIED.to_hresult() {
+            raw = unsafe {
+                CreateFileW(
+                    PCWSTR(path_w.as_ptr()),
+                    (DELETE | FILE_READ_ATTRIBUTES).0,
+                    share,
+                    None,
+                    OPEN_EXISTING,
+                    flags,
+                    None,
+                )
+            };
+        }
+    }
+
+    let raw_handle = match raw {
+        Ok(h) => h,
+        Err(err) => {
+            let code = err.code();
+            if code == ERROR_FILE_NOT_FOUND.to_hresult()
+                || code == ERROR_PATH_NOT_FOUND.to_hresult()
+            {
+                return Ok(None);
+            }
+            return Err(SafeBoxError::win32("CreateFileW(delete)", err));
+        }
+    };
+    let handle = OwnedHandle::new(raw_handle);
+
+    let mut info = BY_HANDLE_FILE_INFORMATION::default();
+    unsafe { GetFileInformationByHandle(handle.raw(), &mut info) }
+        .map_err(|e| SafeBoxError::win32("GetFileInformationByHandle(delete)", e))?;
+    Ok(Some((handle, info)))
+}
+
+fn mark_handle_for_delete(handle: &OwnedHandle, attrs: u32) -> Result<()> {
+    let disp_ex = FILE_DISPOSITION_INFO_EX {
+        Flags: windows::Win32::Storage::FileSystem::FILE_DISPOSITION_INFO_EX_FLAGS(
+            FILE_DISPOSITION_FLAG_DELETE.0
+                | FILE_DISPOSITION_FLAG_POSIX_SEMANTICS.0
+                | FILE_DISPOSITION_FLAG_IGNORE_READONLY_ATTRIBUTE.0,
+        ),
+    };
+    let res = unsafe {
+        SetFileInformationByHandle(
+            handle.raw(),
+            FileDispositionInfoEx,
+            (&disp_ex as *const FILE_DISPOSITION_INFO_EX).cast(),
+            std::mem::size_of::<FILE_DISPOSITION_INFO_EX>() as u32,
+        )
+    };
+    if res.is_ok() {
         return Ok(());
     }
 
+    // Fallback for Windows 10 1703/1709/1803 where FileDispositionInfoEx flags may be unavailable.
+    if (attrs & FILE_ATTRIBUTE_READONLY.0) != 0 {
+        let basic = FILE_BASIC_INFO {
+            FileAttributes: FILE_ATTRIBUTE_NORMAL.0,
+            ..Default::default()
+        };
+        let _ = unsafe {
+            SetFileInformationByHandle(
+                handle.raw(),
+                FileBasicInfo,
+                (&basic as *const FILE_BASIC_INFO).cast(),
+                std::mem::size_of::<FILE_BASIC_INFO>() as u32,
+            )
+        };
+    }
+
+    let disp = FILE_DISPOSITION_INFO { DeleteFile: 1 };
+    unsafe {
+        SetFileInformationByHandle(
+            handle.raw(),
+            FileDispositionInfo,
+            (&disp as *const FILE_DISPOSITION_INFO).cast(),
+            std::mem::size_of::<FILE_DISPOSITION_INFO>() as u32,
+        )
+    }
+    .map_err(|e| SafeBoxError::win32("SetFileInformationByHandle(FileDispositionInfo)", e))
+}
+
+/// Recursively deletes a file or directory using handle-based `FILE_FLAG_OPEN_REPARSE_POINT`
+/// checks and `SetFileInformationByHandle`, eliminating TOCTOU races and never following symlinks
+/// or junctions.
+pub fn remove_no_follow(path: &Path) -> Result<()> {
+    remove_no_follow_rec(path, 0)
+}
+
+fn remove_no_follow_rec(path: &Path, depth: usize) -> Result<()> {
+    if depth > MAX_COPY_DEPTH + 16 {
+        return Err(SafeBoxError::InvalidPath(format!(
+            "directory nesting too deep while deleting: {}",
+            path.display()
+        )));
+    }
+
+    let ext = to_extended_path(path);
+    let Some((handle, info)) = open_no_follow_for_delete(&ext)? else {
+        return Ok(());
+    };
+
+    let attrs = info.dwFileAttributes;
     let is_reparse = (attrs & FILE_ATTRIBUTE_REPARSE_POINT.0) != 0;
     let is_dir = (attrs & FILE_ATTRIBUTE_DIRECTORY.0) != 0;
 
-    // ALWAYS check reparse point before recursing!
-    if is_reparse {
-        if is_dir {
-            unsafe { RemoveDirectoryW(PCWSTR(path_w.as_ptr())) }
-                .map_err(|e| SafeBoxError::win32("RemoveDirectoryW(reparse)", e))?;
-        } else {
-            unsafe { DeleteFileW(PCWSTR(path_w.as_ptr())) }
-                .map_err(|e| SafeBoxError::win32("DeleteFileW(reparse)", e))?;
-        }
-        return Ok(());
-    }
-
-    if !is_dir {
-        if (attrs & FILE_ATTRIBUTE_READONLY.0) != 0 {
-            let _ = unsafe { SetFileAttributesW(PCWSTR(path_w.as_ptr()), FILE_ATTRIBUTE_NORMAL) };
-        }
-        unsafe { DeleteFileW(PCWSTR(path_w.as_ptr())) }
-            .map_err(|e| SafeBoxError::win32("DeleteFileW", e))?;
-        return Ok(());
+    // ALWAYS unlink reparse points via the opened handle without ever recursing!
+    if is_reparse || !is_dir {
+        return mark_handle_for_delete(&handle, attrs);
     }
 
     // Real directory: iterate children and delete recursively without following links.
     let pattern = ext.join("*");
     let pattern_w = to_wide_null(pattern);
     let mut find_data = WIN32_FIND_DATAW::default();
-    let handle = unsafe { FindFirstFileW(PCWSTR(pattern_w.as_ptr()), &mut find_data) };
-    if let Ok(h) = handle {
+    if let Ok(h) = unsafe { FindFirstFileW(PCWSTR(pattern_w.as_ptr()), &mut find_data) } {
         let _guard = FindGuard(h);
         loop {
             let name = find_data_name(&find_data);
             if name != "." && name != ".." {
                 let child = ext.join(name);
-                remove_no_follow(&child)?;
+                remove_no_follow_rec(&child, depth + 1)?;
             }
             if let Err(err) = unsafe { FindNextFileW(h, &mut find_data) } {
                 if err.code() == ERROR_NO_MORE_FILES.to_hresult() {
@@ -365,85 +577,184 @@ pub fn remove_no_follow(path: &Path) -> Result<()> {
         }
     }
 
-    if (attrs & FILE_ATTRIBUTE_READONLY.0) != 0 {
-        let _ = unsafe { SetFileAttributesW(PCWSTR(path_w.as_ptr()), FILE_ATTRIBUTE_NORMAL) };
-    }
-    unsafe { RemoveDirectoryW(PCWSTR(path_w.as_ptr())) }
-        .map_err(|e| SafeBoxError::win32("RemoveDirectoryW", e))?;
-    Ok(())
+    mark_handle_for_delete(&handle, attrs)
 }
 
-/// Copies a file or directory into `dst_dir`, refusing/skipping any reparse points.
-fn copy_no_follow(src: &Path, dst: &Path) -> Result<()> {
+struct CopyBudget {
+    files_copied: usize,
+    bytes_copied: u64,
+}
+
+impl CopyBudget {
+    fn new() -> Self {
+        Self {
+            files_copied: 0,
+            bytes_copied: 0,
+        }
+    }
+}
+
+fn is_same_or_ancestor(ancestor: &Path, candidate: &Path) -> bool {
+    let anc_norm = std::path::absolute(ancestor)
+        .unwrap_or_else(|_| ancestor.to_path_buf())
+        .to_string_lossy()
+        .to_ascii_lowercase();
+    let cand_norm = std::path::absolute(candidate)
+        .unwrap_or_else(|_| candidate.to_path_buf())
+        .to_string_lossy()
+        .to_ascii_lowercase();
+    let anc_clean = anc_norm
+        .strip_prefix(r"\\?\")
+        .unwrap_or(&anc_norm)
+        .trim_end_matches('\\');
+    let cand_clean = cand_norm
+        .strip_prefix(r"\\?\")
+        .unwrap_or(&cand_norm)
+        .trim_end_matches('\\');
+    cand_clean == anc_clean
+        || cand_clean
+            .strip_prefix(anc_clean)
+            .is_some_and(|rest| rest.starts_with('\\'))
+}
+
+/// Copies a file or directory into `dst`, using handle-based `FILE_FLAG_OPEN_REPARSE_POINT`
+/// reads (eliminating TOCTOU races and automatically stripping NTFS Alternate Data Streams),
+/// rejecting hardlinks, and enforcing depth/file-count/byte limits.
+fn copy_no_follow(src: &Path, dst: &Path, depth: usize, budget: &mut CopyBudget) -> Result<()> {
+    if depth > MAX_COPY_DEPTH {
+        return Err(SafeBoxError::InvalidPath(format!(
+            "source directory nesting exceeds limit ({MAX_COPY_DEPTH}): {}",
+            src.display()
+        )));
+    }
+
     let src_ext = to_extended_path(src);
     let dst_ext = to_extended_path(dst);
-    if is_reparse_point(&src_ext)? {
+    let src_w = try_to_wide_null(&src_ext)?;
+
+    let raw = unsafe {
+        CreateFileW(
+            PCWSTR(src_w.as_ptr()),
+            GENERIC_READ.0,
+            FILE_SHARE_READ,
+            None,
+            OPEN_EXISTING,
+            FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS,
+            None,
+        )
+    }
+    .map_err(|e| SafeBoxError::win32("CreateFileW(copy source)", e))?;
+    let src_handle = OwnedHandle::new(raw);
+
+    let mut info = BY_HANDLE_FILE_INFORMATION::default();
+    unsafe { GetFileInformationByHandle(src_handle.raw(), &mut info) }
+        .map_err(|e| SafeBoxError::win32("GetFileInformationByHandle(copy source)", e))?;
+
+    if (info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT.0) != 0 {
         return Err(SafeBoxError::ReparsePointRejected(
             src.display().to_string(),
         ));
     }
 
-    let meta = fs::symlink_metadata(&src_ext)?;
-    if meta.is_file() {
+    if (info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY.0) == 0 {
+        if info.nNumberOfLinks > 1 {
+            return Err(SafeBoxError::InvalidPath(format!(
+                "refusing to import hardlinked file (links={}): {}",
+                info.nNumberOfLinks,
+                src.display()
+            )));
+        }
+
+        budget.files_copied += 1;
+        if budget.files_copied > MAX_COPY_FILES {
+            return Err(SafeBoxError::InvalidPath(format!(
+                "import exceeds maximum file count ({MAX_COPY_FILES})"
+            )));
+        }
+
+        let declared_size = ((info.nFileSizeHigh as u64) << 32) | (info.nFileSizeLow as u64);
+        if budget.bytes_copied.saturating_add(declared_size) > MAX_COPY_BYTES {
+            return Err(SafeBoxError::InvalidPath(format!(
+                "import exceeds maximum total size ({} MiB)",
+                MAX_COPY_BYTES / (1024 * 1024)
+            )));
+        }
+
         if let Some(parent) = dst_ext.parent() {
             fs::create_dir_all(parent)?;
         }
-        fs::copy(&src_ext, &dst_ext)?;
-        return Ok(());
-    }
 
-    if meta.is_dir() {
-        fs::create_dir_all(&dst_ext)?;
-        let pattern = src_ext.join("*");
-        let pattern_w = to_wide_null(pattern);
-        let mut find_data = WIN32_FIND_DATAW::default();
-        let handle = unsafe { FindFirstFileW(PCWSTR(pattern_w.as_ptr()), &mut find_data) }
-            .map_err(|e| SafeBoxError::win32("FindFirstFileW", e))?;
-        let _guard = FindGuard(handle);
+        // Stream only the default unnamed data stream from the already-opened handle so ADS
+        // payloads are never copied and no path-based TOCTOU race can occur.
+        let mut reader = unsafe { fs::File::from_raw_handle(src_handle.into_raw().0) };
+        let mut writer = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&dst_ext)?;
 
-        loop {
-            let name = find_data_name(&find_data);
-            if name != "." && name != ".." {
-                let child_src = src_ext.join(&name);
-                let child_dst = dst_ext.join(&name);
-                if (find_data.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT.0) != 0 {
-                    // Never follow junctions or symlinks when importing untrusted folders.
-                    return Err(SafeBoxError::ReparsePointRejected(
-                        child_src.display().to_string(),
-                    ));
-                }
-                copy_no_follow(&child_src, &child_dst)?;
-            }
-            if let Err(err) = unsafe { FindNextFileW(handle, &mut find_data) } {
-                if err.code() == ERROR_NO_MORE_FILES.to_hresult() {
-                    break;
-                }
-                return Err(SafeBoxError::win32("FindNextFileW", err));
-            }
+        let remaining = MAX_COPY_BYTES.saturating_sub(budget.bytes_copied);
+        let mut limited = Read::by_ref(&mut reader).take(remaining.saturating_add(1));
+        let copied = io::copy(&mut limited, &mut writer)?;
+        if copied > remaining {
+            return Err(SafeBoxError::InvalidPath(format!(
+                "import exceeds maximum total size ({} MiB)",
+                MAX_COPY_BYTES / (1024 * 1024)
+            )));
         }
+        budget.bytes_copied += copied;
+        writer.flush()?;
         return Ok(());
     }
 
-    Err(SafeBoxError::InvalidPath(format!(
-        "unsupported source type: {}",
-        src.display()
-    )))
+    // Real directory: create destination and recurse.
+    drop(src_handle);
+    fs::create_dir_all(&dst_ext)?;
+    let pattern = src_ext.join("*");
+    let pattern_w = try_to_wide_null(pattern)?;
+    let mut find_data = WIN32_FIND_DATAW::default();
+    let handle = unsafe { FindFirstFileW(PCWSTR(pattern_w.as_ptr()), &mut find_data) }
+        .map_err(|e| SafeBoxError::win32("FindFirstFileW", e))?;
+    let _guard = FindGuard(handle);
+
+    loop {
+        let name = find_data_name(&find_data);
+        if name != "." && name != ".." {
+            let child_src = src_ext.join(&name);
+            let child_dst = dst_ext.join(&name);
+            if (find_data.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT.0) != 0 {
+                return Err(SafeBoxError::ReparsePointRejected(
+                    child_src.display().to_string(),
+                ));
+            }
+            copy_no_follow(&child_src, &child_dst, depth + 1, budget)?;
+        }
+        if let Err(err) = unsafe { FindNextFileW(handle, &mut find_data) } {
+            if err.code() == ERROR_NO_MORE_FILES.to_hresult() {
+                break;
+            }
+            return Err(SafeBoxError::win32("FindNextFileW", err));
+        }
+    }
+    Ok(())
 }
 
 /// Lists all `.exe` files inside `dir` (relative paths) without following reparse points.
 pub fn find_executables(root: &Path) -> Result<Vec<String>> {
     let mut out = Vec::new();
-    find_exes_rec(root, root, &mut out)?;
+    find_exes_rec(root, root, 0, &mut out)?;
     out.sort();
     Ok(out)
 }
 
-fn find_exes_rec(root: &Path, dir: &Path, out: &mut Vec<String>) -> Result<()> {
+fn find_exes_rec(root: &Path, dir: &Path, depth: usize, out: &mut Vec<String>) -> Result<()> {
+    if depth > MAX_COPY_DEPTH || out.len() >= MAX_COPY_FILES {
+        return Ok(());
+    }
     if is_reparse_point(dir)? {
         return Ok(());
     }
     let pattern = dir.join("*");
-    let pattern_w = to_wide_null(pattern);
+    let pattern_w = try_to_wide_null(pattern)?;
     let mut find_data = WIN32_FIND_DATAW::default();
     let Ok(handle) = (unsafe { FindFirstFileW(PCWSTR(pattern_w.as_ptr()), &mut find_data) }) else {
         return Ok(());
@@ -458,11 +769,14 @@ fn find_exes_rec(root: &Path, dir: &Path, out: &mut Vec<String>) -> Result<()> {
         {
             let child = dir.join(&name);
             if (find_data.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY.0) != 0 {
-                find_exes_rec(root, &child, out)?;
+                find_exes_rec(root, &child, depth + 1, out)?;
             } else if name.to_ascii_lowercase().ends_with(".exe")
                 && let Ok(rel) = child.strip_prefix(root)
             {
                 out.push(rel.to_string_lossy().into_owned());
+                if out.len() >= MAX_COPY_FILES {
+                    break;
+                }
             }
         }
         if let Err(err) = unsafe { FindNextFileW(handle, &mut find_data) } {
@@ -476,10 +790,12 @@ fn find_exes_rec(root: &Path, dir: &Path, out: &mut Vec<String>) -> Result<()> {
 }
 
 /// Imports an `.exe` file or app folder into a fresh isolated container:
-/// 1. Creates container folder & AppContainer profile (zero capabilities).
-/// 2. Grants container SID R/W/X/D access ONLY on the container folder.
-/// 3. Copies the file or folder into the container folder (rejecting reparse points).
-/// 4. Writes metadata JSON outside the container folder.
+/// 1. Validates source (exists, not a reparse point, not an ancestor of SafeBox root).
+/// 2. Creates container folder & brand-new AppContainer profile (zero capabilities).
+/// 3. Applies a protected explicit DACL via an open handle.
+/// 4. Copies the file or folder via handle-based reads (rejecting reparse points & hardlinks,
+///    stripping ADS, enforcing depth/count/size limits).
+/// 5. Atomically writes metadata JSON outside the container folder.
 ///
 /// On any failure, rolls back the created folder and profile.
 pub fn import_app(source: &Path, preferred_entry: Option<&str>) -> Result<ContainerMeta> {
@@ -495,51 +811,84 @@ pub fn import_app(source: &Path, preferred_entry: Option<&str>) -> Result<Contai
         ));
     }
 
+    let c_root = containers_root()?;
+    let m_root = meta_root()?;
+    let sb_root = safebox_root()?;
+    if is_same_or_ancestor(source, &sb_root) {
+        return Err(SafeBoxError::InvalidPath(format!(
+            "refusing to import SafeBox data directory or ancestor: {}",
+            source.display()
+        )));
+    }
+
+    if source.is_file() {
+        let file_name = source
+            .file_name()
+            .ok_or_else(|| SafeBoxError::InvalidPath("source has no file name".into()))?;
+        validate_relative_safe_path(Path::new(file_name))?;
+        let ext = source
+            .extension()
+            .map(|e| e.to_string_lossy().to_ascii_lowercase())
+            .unwrap_or_default();
+        if ext != "exe" {
+            return Err(SafeBoxError::InvalidPath(format!(
+                "expected an .exe file or folder, got: {}",
+                source.display()
+            )));
+        }
+    }
+
+    if let Some(pref) = preferred_entry {
+        validate_relative_safe_path(Path::new(pref))?;
+    }
+
     let id = Uuid::new_v4().simple().to_string();
-    let profile_name = format!("SafeBox.{id}");
-    let display_name = source
+    let profile_name = expected_profile_name(&id);
+    let raw_name = source
         .file_name()
         .map(|n| n.to_string_lossy().into_owned())
         .unwrap_or_else(|| "App".to_string());
+    let display_name = sanitize_display_text(&raw_name, 128);
 
-    let c_root = containers_root()?;
-    let m_root = meta_root()?;
     fs::create_dir_all(&c_root)?;
     fs::create_dir_all(&m_root)?;
+    ensure_ancestors_no_reparse_points(&c_root)?;
+    ensure_ancestors_no_reparse_points(&m_root)?;
 
     let container_dir = c_root.join(&id);
     fs::create_dir(&container_dir)?;
 
     let setup = (|| -> Result<ContainerMeta> {
-        let sid = create_or_open_profile(&profile_name, &display_name)?;
+        let sid = create_new_profile(&profile_name, &display_name)?;
         grant_container_folder_access(&container_dir, sid.as_psid())?;
 
+        let mut budget = CopyBudget::new();
         let entry_exe = if source.is_file() {
             let file_name = source
                 .file_name()
                 .ok_or_else(|| SafeBoxError::InvalidPath("source has no file name".into()))?;
-            let ext = source
-                .extension()
-                .map(|e| e.to_string_lossy().to_ascii_lowercase())
-                .unwrap_or_default();
-            if ext != "exe" {
-                return Err(SafeBoxError::InvalidPath(format!(
-                    "expected an .exe file or folder, got: {}",
-                    source.display()
-                )));
-            }
             let dst = container_dir.join(file_name);
-            copy_no_follow(source, &dst)?;
+            copy_no_follow(source, &dst, 0, &mut budget)?;
             file_name.to_string_lossy().into_owned()
         } else {
-            copy_no_follow(source, &container_dir)?;
+            copy_no_follow(source, &container_dir, 0, &mut budget)?;
             let exes = find_executables(&container_dir)?;
             if let Some(pref) = preferred_entry {
-                validate_relative_safe_path(Path::new(pref))?;
-                if !container_dir.join(pref).is_file() {
+                let candidate = container_dir.join(pref);
+                if !candidate.is_file() {
                     return Err(SafeBoxError::InvalidPath(format!(
                         "entry executable '{}' not found in copied folder",
                         pref
+                    )));
+                }
+                if is_reparse_point(&candidate)? {
+                    return Err(SafeBoxError::ReparsePointRejected(
+                        candidate.display().to_string(),
+                    ));
+                }
+                if !pref.to_ascii_lowercase().ends_with(".exe") {
+                    return Err(SafeBoxError::InvalidPath(format!(
+                        "entry executable must have an .exe extension: {pref}"
                     )));
                 }
                 pref.to_string()
@@ -576,12 +925,32 @@ pub fn import_app(source: &Path, preferred_entry: Option<&str>) -> Result<Contai
     setup
 }
 
+/// Atomically writes container metadata via temp file + `fsync` + rename so crashes cannot leave
+/// truncated or corrupted metadata JSON files.
 pub fn save_meta(meta: &ContainerMeta) -> Result<()> {
     validate_meta(meta, None)?;
     let path = meta_file(&meta.id)?;
+    let m_root = meta_root()?;
+    fs::create_dir_all(&m_root)?;
+    ensure_ancestors_no_reparse_points(&m_root)?;
+
     let bytes = serde_json::to_vec_pretty(meta)?;
-    fs::write(path, bytes)?;
-    Ok(())
+    let tmp_path = m_root.join(format!("{}.json.{}.tmp", meta.id, Uuid::new_v4().simple()));
+    let write_res = (|| -> Result<()> {
+        let mut f = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&tmp_path)?;
+        f.write_all(&bytes)?;
+        f.sync_all()?;
+        drop(f);
+        fs::rename(&tmp_path, &path)?;
+        Ok(())
+    })();
+    if write_res.is_err() {
+        let _ = fs::remove_file(&tmp_path);
+    }
+    write_res
 }
 
 pub fn load_meta(id: &str) -> Result<ContainerMeta> {
@@ -595,22 +964,41 @@ pub fn load_meta(id: &str) -> Result<ContainerMeta> {
     Ok(meta)
 }
 
-pub fn list_containers() -> Result<Vec<ContainerMeta>> {
+/// Lists valid containers along with warnings for any corrupted or tampered metadata files found
+/// in `%LOCALAPPDATA%\SafeBox\meta`.
+pub fn list_containers_with_warnings() -> Result<(Vec<ContainerMeta>, Vec<String>)> {
     let m_root = meta_root()?;
     if !m_root.is_dir() {
-        return Ok(Vec::new());
+        return Ok((Vec::new(), Vec::new()));
     }
     let mut items = Vec::new();
+    let mut warnings = Vec::new();
     for entry in fs::read_dir(m_root)? {
         let entry = entry?;
         let path = entry.path();
         if path.extension().and_then(|e| e.to_str()) == Some("json") {
             let expected_id = path.file_stem().and_then(|s| s.to_str());
-            let bytes = fs::read(&path)?;
-            if let Ok(meta) = serde_json::from_slice::<ContainerMeta>(&bytes)
-                && validate_meta(&meta, expected_id).is_ok()
-            {
-                items.push(meta);
+            let file_label = path
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_else(|| path.display().to_string());
+            let bytes = match fs::read(&path) {
+                Ok(b) => b,
+                Err(e) => {
+                    warnings.push(format!("Skipped unreadable metadata '{file_label}': {e}"));
+                    continue;
+                }
+            };
+            match serde_json::from_slice::<ContainerMeta>(&bytes) {
+                Ok(meta) => match validate_meta(&meta, expected_id) {
+                    Ok(()) => items.push(meta),
+                    Err(e) => {
+                        warnings.push(format!("Skipped invalid metadata '{file_label}': {e}"))
+                    }
+                },
+                Err(e) => {
+                    warnings.push(format!("Skipped corrupted metadata '{file_label}': {e}"));
+                }
             }
         }
     }
@@ -620,21 +1008,26 @@ pub fn list_containers() -> Result<Vec<ContainerMeta>> {
             .cmp(&b.name.to_lowercase())
             .then(a.id.cmp(&b.id))
     });
-    Ok(items)
+    Ok((items, warnings))
+}
+
+pub fn list_containers() -> Result<Vec<ContainerMeta>> {
+    Ok(list_containers_with_warnings()?.0)
 }
 
 /// Removes a container's AppContainer profile, its folder (never following symlinks or
 /// junctions), and its metadata JSON (only removed if profile and folder deletion succeed).
+/// Acquires the cross-process `ContainerLock` first so deletion cannot race an active run.
 pub fn delete_container(id: &str) -> Result<()> {
+    let lock = ContainerLock::acquire(id)?;
     let meta = load_meta(id)?;
     let root = containers_root()?;
+    ensure_ancestors_no_reparse_points(&root)?;
     let folder = meta.folder_path()?;
 
     // Defense in depth: verify deletion target is strictly a direct child of containers_root.
     verify_direct_child_of(&root, &folder)?;
 
-    // Remove the folder first (without following any reparse points) and remove the profile.
-    // Note: callers must stop any running process in the container before calling delete.
     if folder.exists() || is_reparse_point(&folder).unwrap_or(false) {
         remove_no_follow(&folder)?;
     }
@@ -642,6 +1035,10 @@ pub fn delete_container(id: &str) -> Result<()> {
     delete_profile(&meta.profile_name)?;
 
     fs::remove_file(meta_file(id)?)?;
+
+    let lock_path = lock.path().to_path_buf();
+    drop(lock);
+    let _ = fs::remove_file(lock_path);
     Ok(())
 }
 
