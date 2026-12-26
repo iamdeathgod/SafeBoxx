@@ -4,11 +4,12 @@ use std::time::Duration;
 
 use clap::{Args, Parser, Subcommand};
 use safebox_core::{
-    ContainerMeta, ContainerPolicy, LaunchOptions, delete_container, dir_stats,
-    export_container_file, format_bytes, import_app, import_extra_file, inspect_executable,
-    launch_container, list_containers_with_warnings, load_meta, prune_orphans, record_run_result,
-    reset_container, sanitize_display_text, sanitize_terminal_output, save_meta,
-    token::is_current_process_elevated, validate_policy,
+    ContainerMeta, ContainerMode, ContainerPolicy, GAME_PRESET_MEMORY_MB, GAME_PRESET_PROCESSES,
+    LaunchOptions, delete_container, dir_stats, export_container_file, format_bytes, import_app,
+    import_extra_file, import_in_place, inspect_executable, launch_container,
+    list_containers_with_warnings, load_meta, prune_orphans, record_run_result, reset_container,
+    sanitize_display_text, sanitize_terminal_output, save_meta, token::is_current_process_elevated,
+    validate_policy,
 };
 
 const DEFAULT_MAX_OUTPUT_BYTES: usize = 1024 * 1024;
@@ -16,6 +17,9 @@ const DEFAULT_TIMEOUT_SECS: u64 = 120;
 
 #[derive(Args, Debug, Clone, Default)]
 struct PolicyFlags {
+    /// Apply large-app/game preset (16 GiB RAM, 128 processes; internet/clipboard remain opt-in)
+    #[arg(long)]
+    game_preset: bool,
     /// Optional Job Object memory limit in MiB (16..=32768; default 4096 on 64-bit)
     #[arg(long)]
     max_memory_mb: Option<u32>,
@@ -36,8 +40,12 @@ struct PolicyFlags {
 impl PolicyFlags {
     fn to_policy(&self) -> safebox_core::Result<ContainerPolicy> {
         let policy = ContainerPolicy {
-            max_memory_mb: self.max_memory_mb,
-            max_processes: self.max_processes,
+            max_memory_mb: self
+                .max_memory_mb
+                .or(self.game_preset.then_some(GAME_PRESET_MEMORY_MB)),
+            max_processes: self
+                .max_processes
+                .or(self.game_preset.then_some(GAME_PRESET_PROCESSES)),
             allow_clipboard: self.allow_clipboard,
             allow_internet: self.allow_internet,
             timeout_secs: self.timeout_secs,
@@ -47,7 +55,8 @@ impl PolicyFlags {
     }
 
     fn has_overrides(&self) -> bool {
-        self.max_memory_mb.is_some()
+        self.game_preset
+            || self.max_memory_mb.is_some()
             || self.max_processes.is_some()
             || self.allow_clipboard
             || self.allow_internet
@@ -74,6 +83,9 @@ enum Commands {
         /// Relative path to the entry executable (for folders with multiple .exe files)
         #[arg(long)]
         entry: Option<String>,
+        /// Mount folder in-place with Read & Execute only (instant, 0 extra disk; for 12 GB+ apps/games)
+        #[arg(long)]
+        in_place: bool,
         #[command(flatten)]
         policy: PolicyFlags,
     },
@@ -112,6 +124,9 @@ enum Commands {
         /// Relative path to the entry executable (for folders with multiple .exe files)
         #[arg(long)]
         entry: Option<String>,
+        /// Mount folder in-place with Read & Execute only (instant, 0 extra disk; revokes ACE on exit)
+        #[arg(long)]
+        in_place: bool,
         /// Capture stdout/stderr and print sanitized output (for console tools / probes)
         #[arg(long)]
         capture: bool,
@@ -182,8 +197,9 @@ fn main() -> ExitCode {
         Commands::Import {
             path,
             entry,
+            in_place,
             policy,
-        } => cmd_import(path, entry, policy),
+        } => cmd_import(path, entry, in_place, policy),
         Commands::List { json } => cmd_list(json),
         Commands::Info { id, json } => cmd_info(&id, json),
         Commands::Run {
@@ -195,11 +211,12 @@ fn main() -> ExitCode {
         Commands::RunOnce {
             path,
             entry,
+            in_place,
             capture,
             timeout,
             policy,
             args,
-        } => cmd_run_once(path, entry, capture, timeout, policy, args),
+        } => cmd_run_once(path, entry, in_place, capture, timeout, policy, args),
         Commands::Reset { id } => cmd_reset(&id),
         Commands::AddFile { id, source } => cmd_add_file(&id, source),
         Commands::ExportFile { id, rel_path, dest } => cmd_export_file(&id, &rel_path, dest),
@@ -219,10 +236,15 @@ fn main() -> ExitCode {
 fn cmd_import(
     path: PathBuf,
     entry: Option<String>,
+    in_place: bool,
     policy_flags: PolicyFlags,
 ) -> safebox_core::Result<()> {
     let policy = policy_flags.to_policy()?;
-    let mut meta = import_app(&path, entry.as_deref())?;
+    let mut meta = if in_place {
+        import_in_place(&path, entry.as_deref())?
+    } else {
+        import_app(&path, entry.as_deref())?
+    };
     if policy_flags.has_overrides() {
         meta.policy = policy;
         save_meta(&meta)?;
@@ -231,8 +253,18 @@ fn cmd_import(
     println!("Imported container:");
     println!("  id:      {}", meta.id);
     println!("  name:    {}", sanitize_display_text(&meta.name, 128));
+    println!(
+        "  mode:    {}",
+        match meta.mode {
+            ContainerMode::Copy => "copy",
+            ContainerMode::InPlaceReadOnly => "in_place_read_only",
+        }
+    );
     println!("  profile: {}", meta.profile_name);
     println!("  folder:  {}", folder.display());
+    if meta.mode == ContainerMode::InPlaceReadOnly {
+        println!("  source:  {}", meta.source_path);
+    }
     println!("  entry:   {}", sanitize_display_text(&meta.entry_exe, 260));
     if meta.policy.allow_internet || meta.policy.allow_clipboard {
         println!(
@@ -259,6 +291,9 @@ fn cmd_list(json: bool) -> safebox_core::Result<()> {
     }
     for m in items {
         let mut flags = Vec::new();
+        if m.mode == ContainerMode::InPlaceReadOnly {
+            flags.push("RO");
+        }
         if m.policy.allow_internet {
             flags.push("net");
         }
@@ -301,6 +336,13 @@ fn cmd_info(id: &str, json: bool) -> safebox_core::Result<()> {
 
     println!("Container: {}", sanitize_display_text(&meta.name, 128));
     println!("  id:          {}", meta.id);
+    println!(
+        "  mode:        {}",
+        match meta.mode {
+            ContainerMode::Copy => "copy",
+            ContainerMode::InPlaceReadOnly => "in_place_read_only",
+        }
+    );
     println!("  profile:     {}", meta.profile_name);
     println!("  folder:      {}", folder.display());
     println!(
@@ -423,13 +465,18 @@ fn cmd_run(
 fn cmd_run_once(
     path: PathBuf,
     entry: Option<String>,
+    in_place: bool,
     capture: bool,
     timeout_override: Option<u64>,
     policy_flags: PolicyFlags,
     args: Vec<String>,
 ) -> safebox_core::Result<()> {
     let policy = policy_flags.to_policy()?;
-    let mut meta = import_app(&path, entry.as_deref())?;
+    let mut meta = if in_place {
+        import_in_place(&path, entry.as_deref())?
+    } else {
+        import_app(&path, entry.as_deref())?
+    };
     let _guard = EphemeralGuard {
         id: meta.id.clone(),
     };

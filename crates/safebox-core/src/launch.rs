@@ -28,7 +28,10 @@ use crate::appcontainer::{
 };
 use crate::error::{Result, SafeBoxError};
 use crate::job::JobObject;
-use crate::storage::{ContainerLock, ContainerMeta, ensure_no_reparse_points, validate_meta};
+use crate::storage::{
+    ContainerLock, ContainerMeta, ContainerMode, ensure_ancestors_no_reparse_points,
+    ensure_no_reparse_points, is_reparse_point, validate_in_place_source, validate_meta,
+};
 use crate::token::{
     SE_GROUP_ENABLED, TokenStatus, create_non_admin_token, internet_client_capability_sid,
     is_current_process_elevated, verify_isolated_token,
@@ -404,6 +407,32 @@ fn format_cmdline(exe: &std::path::Path, args: &[String]) -> String {
     cmd
 }
 
+/// Ensures the AppContainer profile's `Temp` directory exists without following any symlink or
+/// junction, since Windows `CreateProcess*` with `SECURITY_CAPABILITIES` unconditionally redirects
+/// `TEMP`/`TMP` to `<AppContainerFolderPath>\Temp` and `CreateAppContainerProfile` does not always
+/// pre-create `Temp`.
+fn ensure_appcontainer_temp_dir(ac_local_appdata: &Path) -> Result<std::path::PathBuf> {
+    let ac_temp = ac_local_appdata.join("Temp");
+    let abs = std::path::absolute(&ac_temp).unwrap_or_else(|_| ac_temp.clone());
+    let mut cur = std::path::PathBuf::new();
+    for comp in abs.components() {
+        cur.push(comp);
+        if matches!(comp, std::path::Component::Normal(_)) {
+            match is_reparse_point(&cur) {
+                Ok(true) => {
+                    return Err(SafeBoxError::ReparsePointRejected(
+                        cur.display().to_string(),
+                    ));
+                }
+                Ok(false) => {}
+                Err(_) if !cur.exists() => std::fs::create_dir(&cur)?,
+                Err(e) => return Err(e),
+            }
+        }
+    }
+    Ok(ac_temp)
+}
+
 /// Builds a minimal, sorted Unicode environment block (`KEY=VALUE\0...\0`) so host secrets and
 /// user-profile paths never leak into the untrusted AppContainer process.
 fn build_sanitized_environment(
@@ -417,18 +446,37 @@ fn build_sanitized_environment(
     let comspec = sys32.join("cmd.exe");
     let container_str = container_dir.to_string_lossy();
     let ac_local_appdata = appcontainer_local_appdata_path(app_container_sid)?;
+    let ac_temp = ensure_appcontainer_temp_dir(&ac_local_appdata)?;
+    let ac_temp_str = ac_temp.to_string_lossy().into_owned();
+
+    // Windows `CreateProcess*` with `SECURITY_CAPABILITIES` reads `LOCALAPPDATA` from
+    // `lpEnvironment` as the *unsandboxed* base directory and appends `\Packages\<moniker>\AC`
+    // (and `\Temp` for `TEMP`/`TMP`). Passing the already-redirected `ac_local_appdata` causes
+    // Windows to double-append `\Packages\<moniker>\AC\Packages\<moniker>\AC`.
+    let base_local_appdata = ac_local_appdata
+        .parent()
+        .and_then(|pkg_dir| pkg_dir.parent())
+        .filter(|pkgs| {
+            pkgs.file_name()
+                .is_some_and(|n| n.to_string_lossy().eq_ignore_ascii_case("Packages"))
+        })
+        .and_then(|pkgs| pkgs.parent())
+        .map(|base| base.to_path_buf())
+        .or_else(|| std::env::var_os("LOCALAPPDATA").map(std::path::PathBuf::from))
+        .ok_or(SafeBoxError::MissingEnv("LOCALAPPDATA"))?;
 
     let mut vars: Vec<(&str, String)> = vec![
         ("ComSpec", comspec.to_string_lossy().into_owned()),
         (
             "LOCALAPPDATA",
-            ac_local_appdata.to_string_lossy().into_owned(),
+            base_local_appdata.to_string_lossy().into_owned(),
         ),
         ("PATH", format!("{sys32_str};{win_str}")),
         ("PATHEXT", ".COM;.EXE;.BAT;.CMD".to_string()),
+        ("SAFEBOX_SCRATCH", container_str.into_owned()),
         ("SystemRoot", win_str.clone().into_owned()),
-        ("TEMP", container_str.clone().into_owned()),
-        ("TMP", container_str.into_owned()),
+        ("TEMP", ac_temp_str.clone()),
+        ("TMP", ac_temp_str),
         ("WINDIR", win_str.into_owned()),
     ];
 
@@ -480,8 +528,20 @@ pub fn launch_container(meta: &ContainerMeta, opts: &LaunchOptions) -> Result<Ru
         )));
     }
 
-    // Refuse to launch if any ancestor, container folder, or exe path traverses a reparse point.
-    ensure_no_reparse_points(&container_dir, &exe_path)?;
+    // Refuse to launch if any ancestor, container scratch folder, or exe path traverses a reparse point.
+    ensure_ancestors_no_reparse_points(&container_dir)?;
+    let launch_cwd = match meta.mode {
+        ContainerMode::Copy => {
+            ensure_no_reparse_points(&container_dir, &exe_path)?;
+            container_dir.clone()
+        }
+        ContainerMode::InPlaceReadOnly => {
+            let source_dir = std::path::PathBuf::from(&meta.source_path);
+            validate_in_place_source(&source_dir)?;
+            ensure_no_reparse_points(&source_dir, &exe_path)?;
+            source_dir
+        }
+    };
 
     // 1. Derive AppContainer SID (must correspond to the container's dedicated profile).
     let sid = derive_sid(&meta.profile_name)?;
@@ -595,7 +655,7 @@ pub fn launch_container(meta: &ContainerMeta, opts: &LaunchOptions) -> Result<Ru
 
     let exe_w = try_to_wide_null(&exe_path)?;
     let mut cmd_w = try_to_wide_null(format_cmdline(&exe_path, &opts.args))?;
-    let cwd_w = try_to_wide_null(&container_dir)?;
+    let cwd_w = try_to_wide_null(&launch_cwd)?;
     let env_block = build_sanitized_environment(&container_dir, sid.as_psid())?;
 
     let mut pi = PROCESS_INFORMATION::default();

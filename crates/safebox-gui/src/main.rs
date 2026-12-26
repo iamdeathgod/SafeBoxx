@@ -9,14 +9,15 @@ use std::time::Duration;
 
 use eframe::egui;
 use safebox_core::{
-    ActivityDiff, ContainerMeta, DirectorySnapshot, ExeInspection, LaunchOptions,
-    MAX_MEMORY_LIMIT_MB, MAX_PROCESS_LIMIT, MAX_TIMEOUT_SECS, MIN_MEMORY_LIMIT_MB,
-    MIN_PROCESS_LIMIT, MIN_TIMEOUT_SECS, RunningProcess, delete_container, diff_snapshots,
-    dir_stats, export_container_file, find_executables, format_bytes, import_app,
-    import_extra_file, inspect_executable, is_reparse_point, launch_container,
-    list_containers_with_warnings, record_run_result, reset_container, sanitize_display_text,
-    sanitize_terminal_output, save_meta, snapshot_directory, system_windows_dir,
-    token::is_current_process_elevated, validate_policy,
+    ActivityDiff, ContainerMeta, ContainerMode, DirectorySnapshot, ExeInspection,
+    GAME_PRESET_MEMORY_MB, GAME_PRESET_PROCESSES, LaunchOptions, MAX_MEMORY_LIMIT_MB,
+    MAX_PROCESS_LIMIT, MAX_TIMEOUT_SECS, MIN_MEMORY_LIMIT_MB, MIN_PROCESS_LIMIT, MIN_TIMEOUT_SECS,
+    RunningProcess, delete_container, diff_snapshots_lazy, dir_stats, export_container_file,
+    find_executables, format_bytes, import_app, import_extra_file, import_in_place,
+    inspect_executable, is_reparse_point, launch_container, list_containers_with_warnings,
+    record_run_result, reset_container, sanitize_display_text, sanitize_terminal_output, save_meta,
+    snapshot_directory_fast, system_windows_dir, token::is_current_process_elevated,
+    validate_policy,
 };
 
 const ICON_RGBA_64: &[u8] = include_bytes!("../../../assets/safebox_64.rgba");
@@ -115,6 +116,7 @@ struct SafeBoxApp {
     policy_timeout_input: HashMap<String, String>,
     pending_delete: Option<ContainerMeta>,
     pending_reset: Option<ContainerMeta>,
+    pending_inplace_prompt: Option<(PathBuf, String)>,
     busy_label: Option<String>,
     worker_rx: Option<Receiver<WorkerResult>>,
     status_msg: Option<String>,
@@ -146,6 +148,7 @@ impl SafeBoxApp {
             policy_timeout_input: HashMap::new(),
             pending_delete: None,
             pending_reset: None,
+            pending_inplace_prompt: None,
             busy_label: None,
             worker_rx: None,
             status_msg: None,
@@ -168,10 +171,20 @@ impl SafeBoxApp {
                 self.disk_usage.clear();
                 for c in &self.containers {
                     if let Ok(folder) = c.folder_path() {
-                        if let Ok(exes) = find_executables(&folder) {
+                        self.disk_usage.insert(c.id.clone(), dir_stats(&folder));
+                        if c.mode == ContainerMode::Copy
+                            && let Ok(exes) = find_executables(&folder)
+                        {
                             self.exe_choices.insert(c.id.clone(), exes);
                         }
-                        self.disk_usage.insert(c.id.clone(), dir_stats(&folder));
+                    }
+                    if c.mode == ContainerMode::InPlaceReadOnly {
+                        let source = PathBuf::from(&c.source_path);
+                        if source.is_dir()
+                            && let Ok(exes) = find_executables(&source)
+                        {
+                            self.exe_choices.insert(c.id.clone(), exes);
+                        }
                     }
                     self.policy_memory_input
                         .entry(c.id.clone())
@@ -244,6 +257,30 @@ impl SafeBoxApp {
         });
     }
 
+    fn start_import_in_place(&mut self, folder: PathBuf, ctx: &egui::Context) {
+        if self.is_busy() {
+            return;
+        }
+        self.error_msg = None;
+        let label = folder
+            .file_name()
+            .map(|n| sanitize_display_text(&n.to_string_lossy(), 128))
+            .unwrap_or_else(|| folder.display().to_string());
+        self.busy_label = Some(format!("Linking '{label}' in-place (read-only)..."));
+
+        let (tx, rx) = mpsc::channel();
+        let ctx_clone = ctx.clone();
+        self.worker_rx = Some(rx);
+        thread::spawn(move || {
+            let result = import_in_place(&folder, None);
+            let _ = tx.send(WorkerResult::Import {
+                path: folder,
+                result,
+            });
+            ctx_clone.request_repaint();
+        });
+    }
+
     fn start_delete(&mut self, meta: ContainerMeta, ctx: &egui::Context) {
         if self.is_busy() {
             return;
@@ -301,13 +338,27 @@ impl SafeBoxApp {
         match msg {
             WorkerResult::Import { path, result } => match result {
                 Ok(meta) => {
-                    self.status_msg =
-                        Some(format!("Imported '{}' into isolated container.", meta.name));
+                    let msg = if meta.mode == ContainerMode::InPlaceReadOnly {
+                        format!("Linked '{}' in-place (read-only).", meta.name)
+                    } else {
+                        format!("Imported '{}' into isolated container.", meta.name)
+                    };
+                    self.status_msg = Some(msg);
                     self.selected_id = Some(meta.id.clone());
                     self.refresh_containers();
                 }
                 Err(e) => {
-                    self.error_msg = Some(format!("Import failed for '{}': {e}", path.display()));
+                    let err_text = e.to_string();
+                    let oversized = err_text.contains("exceeds maximum total size")
+                        || err_text.contains("exceeds maximum file count");
+                    if oversized && path.is_dir() {
+                        self.pending_inplace_prompt = Some((path, err_text));
+                    } else {
+                        self.error_msg = Some(format!(
+                            "Import failed for '{}': {err_text}",
+                            path.display()
+                        ));
+                    }
                 }
             },
             WorkerResult::Delete { name, id, result } => match result {
@@ -351,11 +402,13 @@ impl SafeBoxApp {
         if let Some(before) = self.pre_run_snapshots.remove(id)
             && let Some(meta) = self.containers.iter().find(|c| c.id == id)
             && let Ok(folder) = meta.folder_path()
-            && let Ok(after) = snapshot_directory(&folder)
+            && let Ok(after) = snapshot_directory_fast(&folder)
         {
             self.disk_usage.insert(id.to_string(), dir_stats(&folder));
-            self.activity_diffs
-                .insert(id.to_string(), diff_snapshots(&before, &after));
+            self.activity_diffs.insert(
+                id.to_string(),
+                diff_snapshots_lazy(&folder, &before, &after),
+            );
         }
     }
 
@@ -464,7 +517,7 @@ impl SafeBoxApp {
         }
         if !ephemeral
             && let Ok(folder) = meta.folder_path()
-            && let Ok(snap) = snapshot_directory(&folder)
+            && let Ok(snap) = snapshot_directory_fast(&folder)
         {
             self.pre_run_snapshots.insert(meta.id.clone(), snap);
         }
@@ -589,6 +642,7 @@ impl eframe::App for SafeBoxApp {
         if !ctx.egui_wants_keyboard_input()
             && self.pending_delete.is_none()
             && self.pending_reset.is_none()
+            && self.pending_inplace_prompt.is_none()
             && !self.is_busy()
             && let Some(sel_id) = self.selected_id.clone()
             && let Some(sel_meta) = self.containers.iter().find(|c| c.id == sel_id).cloned()
@@ -692,11 +746,21 @@ impl eframe::App for SafeBoxApp {
                             {
                                 self.start_import(vec![path], &ctx);
                             }
+                            if ui
+                                .add_enabled(!is_busy, egui::Button::new("Link Folder (RO)..."))
+                                .on_hover_text(
+                                    "Instant zero-copy mount (read-only) for large 12 GB+ apps and games",
+                                )
+                                .clicked()
+                                && let Some(path) = rfd::FileDialog::new().pick_folder()
+                            {
+                                self.start_import_in_place(path, &ctx);
+                            }
                         });
                         ui.add_space(2.0);
                         ui.label(
                             egui::RichText::new(
-                                "Files are copied into their own container folder. Links/junctions are rejected.",
+                                "Copy mode isolates files (≤ 2 GiB). Link Folder (RO) mounts large apps in-place read-only with 0 extra disk space.",
                             )
                             .small()
                             .weak(),
@@ -773,6 +837,9 @@ impl eframe::App for SafeBoxApp {
                                 if is_run {
                                     badges.push_str("[RUNNING] ");
                                 }
+                                if c.mode == ContainerMode::InPlaceReadOnly {
+                                    badges.push_str("[RO] ");
+                                }
                                 if c.policy.allow_internet {
                                     badges.push_str("[NET] ");
                                 }
@@ -841,9 +908,27 @@ impl eframe::App for SafeBoxApp {
                         });
 
                         ui.label(format!("ID: {}", meta.id));
+                        ui.label(format!(
+                            "Mode: {}",
+                            match meta.mode {
+                                ContainerMode::Copy => "Isolated Copy",
+                                ContainerMode::InPlaceReadOnly => "In-Place (Read-Only)",
+                            }
+                        ));
                         ui.label(format!("Profile: {}", meta.profile_name));
+                        if meta.mode == ContainerMode::InPlaceReadOnly {
+                            ui.label(format!("Source (RO): {}", meta.source_path));
+                        }
                         if let Some((bytes, files)) = self.disk_usage.get(&meta.id) {
-                            ui.label(format!("Disk: {} ({files} files)", format_bytes(*bytes)));
+                            let disk_label = if meta.mode == ContainerMode::InPlaceReadOnly {
+                                "Scratch"
+                            } else {
+                                "Disk"
+                            };
+                            ui.label(format!(
+                                "{disk_label}: {} ({files} files)",
+                                format_bytes(*bytes)
+                            ));
                         }
                         if let (Some(ts), Some(code)) = (meta.last_run_unix, meta.last_exit_code) {
                             ui.label(format!("Last run: unix={ts} (exit {code})"));
@@ -988,7 +1073,20 @@ impl eframe::App for SafeBoxApp {
                                                 .hint_text("120"),
                                         );
                                     });
-                                    if ui.small_button("Save Limits").clicked() {
+                                    ui.horizontal(|ui| {
+                                        if ui.small_button("Game Preset (16 GiB / 128 procs)")
+                                            .on_hover_text(
+                                                "Raises RAM/process caps for large apps/games; keeps internet and clipboard blocked",
+                                            )
+                                            .clicked()
+                                        {
+                                            meta.policy.max_memory_mb = Some(GAME_PRESET_MEMORY_MB);
+                                            meta.policy.max_processes = Some(GAME_PRESET_PROCESSES);
+                                            *mem_str = GAME_PRESET_MEMORY_MB.to_string();
+                                            *procs_str = GAME_PRESET_PROCESSES.to_string();
+                                            policy_changed = true;
+                                        }
+                                        if ui.small_button("Save Limits").clicked() {
                                         let parse_opt_u32 = |raw: &str, name: &str| -> Result<Option<u32>, String> {
                                             let t = raw.trim();
                                             if t.is_empty() {
@@ -1041,6 +1139,7 @@ impl eframe::App for SafeBoxApp {
                                             }
                                         }
                                     }
+                                    });
                                 });
                                 if policy_changed {
                                     if let Err(e) = save_meta(&meta) {
@@ -1338,6 +1437,49 @@ impl eframe::App for SafeBoxApp {
             );
         });
 
+        // Prompt when a dropped/picked folder exceeds Copy limits (offer instant In-Place RO).
+        if let Some((folder, reason)) = self.pending_inplace_prompt.clone() {
+            let mut close_dialog = false;
+            let mut do_link = false;
+
+            egui::Window::new("Folder Too Large to Copy")
+                .collapsible(false)
+                .resizable(false)
+                .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
+                .show(&ctx, |ui| {
+                    ui.label(format!(
+                        "'{}' cannot be copied into SafeBox:",
+                        folder
+                            .file_name()
+                            .map(|n| sanitize_display_text(&n.to_string_lossy(), 128))
+                            .unwrap_or_else(|| folder.display().to_string())
+                    ));
+                    ui.label(egui::RichText::new(&reason).small().weak());
+                    ui.add_space(6.0);
+                    ui.label(
+                        "Link it in-place (Read-Only)? This takes milliseconds and uses 0 extra disk space. \
+                         SafeBox adds a single read/execute AppContainer permission and removes it on delete.",
+                    );
+                    ui.add_space(10.0);
+                    ui.horizontal(|ui| {
+                        if ui.button("Cancel").clicked() {
+                            close_dialog = true;
+                        }
+                        if ui.button("Link In-Place (RO)").clicked() {
+                            do_link = true;
+                            close_dialog = true;
+                        }
+                    });
+                });
+
+            if do_link {
+                self.start_import_in_place(folder, &ctx);
+            }
+            if close_dialog {
+                self.pending_inplace_prompt = None;
+            }
+        }
+
         // Confirmation dialog for Reset
         if let Some(target) = self.pending_reset.clone() {
             let mut close_dialog = false;
@@ -1348,18 +1490,30 @@ impl eframe::App for SafeBoxApp {
                 .resizable(false)
                 .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
                 .show(&ctx, |ui| {
-                    ui.label(format!(
-                        "Reset container '{}' to a clean copy?",
-                        sanitize_display_text(&target.name, 128)
-                    ));
-                    ui.label(
-                        egui::RichText::new(format!(
+                    let msg = if target.mode == ContainerMode::InPlaceReadOnly {
+                        format!(
+                            "Clear scratch folder data for '{}'?",
+                            sanitize_display_text(&target.name, 128)
+                        )
+                    } else {
+                        format!(
+                            "Reset container '{}' to a clean copy?",
+                            sanitize_display_text(&target.name, 128)
+                        )
+                    };
+                    let detail = if target.mode == ContainerMode::InPlaceReadOnly {
+                        format!(
+                            "Removes temporary/writable data inside SafeBox's scratch folder.\nYour original folder is NOT modified:\n{}",
+                            target.source_path
+                        )
+                    } else {
+                        format!(
                             "Deletes all files inside the container and re-copies from:\n{}",
                             target.source_path
-                        ))
-                        .small()
-                        .weak(),
-                    );
+                        )
+                    };
+                    ui.label(msg);
+                    ui.label(egui::RichText::new(detail).small().weak());
                     ui.add_space(10.0);
                     ui.horizontal(|ui| {
                         if ui.button("Cancel").clicked() {
@@ -1394,13 +1548,12 @@ impl eframe::App for SafeBoxApp {
                         "Permanently delete container '{}'?",
                         sanitize_display_text(&target.name, 128)
                     ));
-                    ui.label(
-                        egui::RichText::new(
-                            "This stops any running process, removes its AppContainer profile, and deletes its folder without following links or junctions.",
-                        )
-                        .small()
-                        .weak(),
-                    );
+                    let detail = if target.mode == ContainerMode::InPlaceReadOnly {
+                        "Stops any running process, revokes the AppContainer read-only ACE from the source folder (your source files are NOT deleted), removes its profile, and deletes SafeBox's scratch folder."
+                    } else {
+                        "This stops any running process, removes its AppContainer profile, and deletes its folder without following links or junctions."
+                    };
+                    ui.label(egui::RichText::new(detail).small().weak());
                     ui.add_space(10.0);
                     ui.horizontal(|ui| {
                         if ui.button("Cancel").clicked() {

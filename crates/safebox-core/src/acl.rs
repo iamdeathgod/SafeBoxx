@@ -3,14 +3,14 @@ use std::path::Path;
 
 use windows::Win32::Foundation::{ERROR_SUCCESS, HLOCAL, LocalFree};
 use windows::Win32::Security::Authorization::{
-    EXPLICIT_ACCESS_W, GRANT_ACCESS, SE_FILE_OBJECT, SetEntriesInAclW, SetSecurityInfo,
-    TRUSTEE_IS_SID, TRUSTEE_IS_UNKNOWN, TRUSTEE_W,
+    ACCESS_MODE, EXPLICIT_ACCESS_W, GRANT_ACCESS, GetSecurityInfo, REVOKE_ACCESS, SE_FILE_OBJECT,
+    SetEntriesInAclW, SetSecurityInfo, TRUSTEE_IS_SID, TRUSTEE_IS_UNKNOWN, TRUSTEE_W,
 };
 use windows::Win32::Security::{
     ACE_FLAGS, ACL, CONTAINER_INHERIT_ACE, CreateWellKnownSid, DACL_SECURITY_INFORMATION,
     GetTokenInformation, INHERIT_ONLY_ACE, IsValidSid, OBJECT_INHERIT_ACE,
-    PROTECTED_DACL_SECURITY_INFORMATION, PSID, SECURITY_MAX_SID_SIZE, TOKEN_QUERY, TOKEN_USER,
-    TokenUser, WinBuiltinAdministratorsSid, WinLocalSystemSid,
+    PROTECTED_DACL_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR, PSID, SECURITY_MAX_SID_SIZE,
+    TOKEN_QUERY, TOKEN_USER, TokenUser, WinBuiltinAdministratorsSid, WinLocalSystemSid,
 };
 use windows::Win32::Storage::FileSystem::{
     BY_HANDLE_FILE_INFORMATION, CreateFileW, DELETE, FILE_ALL_ACCESS, FILE_ATTRIBUTE_DIRECTORY,
@@ -96,10 +96,15 @@ fn well_known_sid_buf(sid_type: windows::Win32::Security::WELL_KNOWN_SID_TYPE) -
     Ok(buf)
 }
 
-fn grant_entry(sid: PSID, permissions: u32, inheritance: ACE_FLAGS) -> EXPLICIT_ACCESS_W {
+fn sid_entry(
+    sid: PSID,
+    mode: ACCESS_MODE,
+    permissions: u32,
+    inheritance: ACE_FLAGS,
+) -> EXPLICIT_ACCESS_W {
     EXPLICIT_ACCESS_W {
         grfAccessPermissions: permissions,
-        grfAccessMode: GRANT_ACCESS,
+        grfAccessMode: mode,
         grfInheritance: inheritance,
         Trustee: TRUSTEE_W {
             pMultipleTrustee: std::ptr::null_mut(),
@@ -111,22 +116,12 @@ fn grant_entry(sid: PSID, permissions: u32, inheritance: ACE_FLAGS) -> EXPLICIT_
     }
 }
 
-/// Applies a **protected, explicit** DACL on `container_dir` via an open handle (opened with
-/// `FILE_FLAG_OPEN_REPARSE_POINT`) so:
-/// - No path-based TOCTOU race exists between reparse verification and DACL assignment.
-/// - Unexpected inherited ACEs (e.g. `ALL APPLICATION PACKAGES`, `Users`, `Everyone`) are stripped.
-/// - `SYSTEM`, `BUILTIN\Administrators`, and the current user retain full control.
-/// - The container's own AppContainer SID gets R/W/X + `FILE_DELETE_CHILD` on the container root
-///   (omitting `DELETE`, `WRITE_DAC`, and `WRITE_OWNER`), and R/W/X + `DELETE` + `FILE_DELETE_CHILD`
-///   inherited to child files/subdirectories (still omitting `WRITE_DAC` and `WRITE_OWNER`).
-pub fn grant_container_folder_access(container_dir: &Path, app_container_sid: PSID) -> Result<()> {
-    if app_container_sid.is_invalid() || !unsafe { IsValidSid(app_container_sid) }.as_bool() {
-        return Err(SafeBoxError::IsolationFailed(
-            "invalid AppContainer SID passed to grant_container_folder_access".into(),
-        ));
-    }
+fn grant_entry(sid: PSID, permissions: u32, inheritance: ACE_FLAGS) -> EXPLICIT_ACCESS_W {
+    sid_entry(sid, GRANT_ACCESS, permissions, inheritance)
+}
 
-    let ext = to_extended_path(container_dir);
+fn open_dir_no_reparse(dir: &Path, label: &'static str) -> Result<OwnedHandle> {
+    let ext = to_extended_path(dir);
     let path_w = try_to_wide_null(&ext)?;
 
     let raw_handle = unsafe {
@@ -140,24 +135,47 @@ pub fn grant_container_folder_access(container_dir: &Path, app_container_sid: PS
             None,
         )
     }
-    .map_err(|e| SafeBoxError::win32("CreateFileW(container_dir ACL)", e))?;
+    .map_err(|e| SafeBoxError::win32(label, e))?;
     let handle = OwnedHandle::new(raw_handle);
 
     let mut info = BY_HANDLE_FILE_INFORMATION::default();
     unsafe { GetFileInformationByHandle(handle.raw(), &mut info) }
-        .map_err(|e| SafeBoxError::win32("GetFileInformationByHandle(container_dir)", e))?;
+        .map_err(|e| SafeBoxError::win32("GetFileInformationByHandle(dir ACL)", e))?;
 
     if (info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT.0) != 0 {
         return Err(SafeBoxError::ReparsePointRejected(
-            container_dir.display().to_string(),
+            dir.display().to_string(),
         ));
     }
     if (info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY.0) == 0 {
         return Err(SafeBoxError::InvalidPath(format!(
-            "container path is not a directory: {}",
-            container_dir.display()
+            "path is not a directory: {}",
+            dir.display()
         )));
     }
+    Ok(handle)
+}
+
+fn validate_sid(sid: PSID, label: &'static str) -> Result<()> {
+    if sid.is_invalid() || !unsafe { IsValidSid(sid) }.as_bool() {
+        return Err(SafeBoxError::IsolationFailed(format!(
+            "invalid AppContainer SID passed to {label}"
+        )));
+    }
+    Ok(())
+}
+
+/// Applies a **protected, explicit** DACL on `container_dir` via an open handle (opened with
+/// `FILE_FLAG_OPEN_REPARSE_POINT`) so:
+/// - No path-based TOCTOU race exists between reparse verification and DACL assignment.
+/// - Unexpected inherited ACEs (e.g. `ALL APPLICATION PACKAGES`, `Users`, `Everyone`) are stripped.
+/// - `SYSTEM`, `BUILTIN\Administrators`, and the current user retain full control.
+/// - The container's own AppContainer SID gets R/W/X + `FILE_DELETE_CHILD` on the container root
+///   (omitting `DELETE`, `WRITE_DAC`, and `WRITE_OWNER`), and R/W/X + `DELETE` + `FILE_DELETE_CHILD`
+///   inherited to child files/subdirectories (still omitting `WRITE_DAC` and `WRITE_OWNER`).
+pub fn grant_container_folder_access(container_dir: &Path, app_container_sid: PSID) -> Result<()> {
+    validate_sid(app_container_sid, "grant_container_folder_access")?;
+    let handle = open_dir_no_reparse(container_dir, "CreateFileW(container_dir ACL)")?;
 
     let system_buf = well_known_sid_buf(WinLocalSystemSid)?;
     let admins_buf = well_known_sid_buf(WinBuiltinAdministratorsSid)?;
@@ -213,5 +231,94 @@ pub fn grant_container_folder_access(container_dir: &Path, app_container_sid: PS
         return Err(SafeBoxError::win32_code("SetSecurityInfo", status.0));
     }
 
+    Ok(())
+}
+
+/// Merges a **read-only, execute-allowed** (`FILE_GENERIC_READ | FILE_GENERIC_EXECUTE`, inheriting)
+/// ACE for `app_container_sid` into `source_dir`'s existing DACL without setting
+/// `PROTECTED_DACL_SECURITY_INFORMATION`, preserving all existing user/admin permissions.
+/// Opened via handle with `FILE_FLAG_OPEN_REPARSE_POINT` to prevent symlink/junction attacks.
+pub fn grant_readonly_in_place_access(source_dir: &Path, app_container_sid: PSID) -> Result<()> {
+    validate_sid(app_container_sid, "grant_readonly_in_place_access")?;
+    modify_existing_dacl(
+        source_dir,
+        "CreateFileW(in-place RX ACL)",
+        sid_entry(
+            app_container_sid,
+            GRANT_ACCESS,
+            FILE_GENERIC_READ.0 | FILE_GENERIC_EXECUTE.0,
+            OBJECT_INHERIT_ACE | CONTAINER_INHERIT_ACE,
+        ),
+    )
+}
+
+/// Revokes all explicit ACEs belonging to `app_container_sid` from `source_dir`'s existing DACL.
+/// Used on container deletion and rollback so in-place mounts leave the source folder clean.
+pub fn revoke_sid_access(source_dir: &Path, app_container_sid: PSID) -> Result<()> {
+    validate_sid(app_container_sid, "revoke_sid_access")?;
+    modify_existing_dacl(
+        source_dir,
+        "CreateFileW(in-place revoke ACL)",
+        sid_entry(app_container_sid, REVOKE_ACCESS, 0, ACE_FLAGS(0)),
+    )
+}
+
+fn modify_existing_dacl(dir: &Path, label: &'static str, entry: EXPLICIT_ACCESS_W) -> Result<()> {
+    let handle = open_dir_no_reparse(dir, label)?;
+
+    let mut old_dacl: *mut ACL = std::ptr::null_mut();
+    let mut sd = PSECURITY_DESCRIPTOR::default();
+    let status = unsafe {
+        GetSecurityInfo(
+            handle.raw(),
+            SE_FILE_OBJECT,
+            DACL_SECURITY_INFORMATION,
+            None,
+            None,
+            Some(&mut old_dacl),
+            None,
+            Some(&mut sd),
+        )
+    };
+    if status != ERROR_SUCCESS {
+        return Err(SafeBoxError::win32_code("GetSecurityInfo", status.0));
+    }
+    let _sd_guard = LocalAllocGuard(HLOCAL(sd.0));
+
+    if old_dacl.is_null() {
+        return Err(SafeBoxError::IsolationFailed(format!(
+            "refusing to modify NULL DACL on {}",
+            dir.display()
+        )));
+    }
+
+    let entries = [entry];
+    let mut new_dacl: *mut ACL = std::ptr::null_mut();
+    let status = unsafe { SetEntriesInAclW(Some(&entries), Some(old_dacl), &mut new_dacl) };
+    if status != ERROR_SUCCESS {
+        return Err(SafeBoxError::win32_code(
+            "SetEntriesInAclW(in-place)",
+            status.0,
+        ));
+    }
+    let _acl_guard = LocalAllocGuard(HLOCAL(new_dacl.cast()));
+
+    let status = unsafe {
+        SetSecurityInfo(
+            handle.raw(),
+            SE_FILE_OBJECT,
+            DACL_SECURITY_INFORMATION,
+            None,
+            None,
+            Some(new_dacl as *const ACL),
+            None,
+        )
+    };
+    if status != ERROR_SUCCESS {
+        return Err(SafeBoxError::win32_code(
+            "SetSecurityInfo(in-place)",
+            status.0,
+        ));
+    }
     Ok(())
 }
