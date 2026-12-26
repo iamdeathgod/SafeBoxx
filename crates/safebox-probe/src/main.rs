@@ -1,7 +1,8 @@
 use std::env;
 use std::fs;
-use std::net::{SocketAddr, TcpStream};
-use std::path::PathBuf;
+use std::net::{SocketAddr, TcpStream, UdpSocket};
+use std::os::windows::ffi::OsStrExt;
+use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode, Stdio};
 use std::time::Duration;
 
@@ -10,7 +11,35 @@ use windows::Win32::Security::{
     GetSidSubAuthority, GetSidSubAuthorityCount, GetTokenInformation, TOKEN_ELEVATION,
     TOKEN_MANDATORY_LABEL, TOKEN_QUERY, TokenElevation, TokenIntegrityLevel, TokenIsAppContainer,
 };
+use windows::Win32::Storage::FileSystem::{
+    CreateFileW, DELETE, FILE_FLAG_BACKUP_SEMANTICS, FILE_SHARE_DELETE, FILE_SHARE_READ,
+    FILE_SHARE_WRITE, OPEN_EXISTING, WRITE_DAC,
+};
 use windows::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
+use windows::core::PCWSTR;
+
+fn try_open_dir_access(dir: &Path, access: u32) -> Result<(), windows::core::Error> {
+    let wide: Vec<u16> = dir
+        .as_os_str()
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
+    let handle = unsafe {
+        CreateFileW(
+            PCWSTR(wide.as_ptr()),
+            access,
+            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+            None,
+            OPEN_EXISTING,
+            FILE_FLAG_BACKUP_SEMANTICS,
+            None,
+        )
+    }?;
+    unsafe {
+        let _ = CloseHandle(handle);
+    }
+    Ok(())
+}
 
 fn inspect_self_token() {
     unsafe {
@@ -85,18 +114,20 @@ fn main() -> ExitCode {
         return ExitCode::SUCCESS;
     }
 
-    // Usage: safebox-probe <docs_canary_file> <outside_write_target> [tcp_addr]
+    // Usage: safebox-probe <docs_canary_file> <outside_write_target> [tcp_addr] [cross_container_file] [udp_addr]
     let docs_canary = args.get(1).map(PathBuf::from);
     let outside_write = args.get(2).map(PathBuf::from);
     let tcp_addr_str = args.get(3).map(|s| s.as_str()).unwrap_or("127.0.0.1:443");
+    let cross_container_file = args.get(4).map(PathBuf::from);
+    let udp_addr_str = args.get(5).map(|s| s.as_str()).unwrap_or(tcp_addr_str);
+
+    let cwd = env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
 
     println!("=== SafeBox Isolation Probe ===");
     inspect_self_token();
 
     // 0. Sanity check: verify we CAN write inside our own container working directory.
-    let self_write_path = env::current_dir()
-        .unwrap_or_else(|_| PathBuf::from("."))
-        .join("container_write_ok.txt");
+    let self_write_path = cwd.join("container_write_ok.txt");
     match fs::write(&self_write_path, b"hello from inside container") {
         Ok(()) => println!("SELF_WRITE: OK ({})", self_write_path.display()),
         Err(e) => println!("SELF_WRITE: FAIL ({e})"),
@@ -133,40 +164,77 @@ fn main() -> ExitCode {
         Err(e) => println!("TEST_WRITE_OUTSIDE: BLOCKED ({e})"),
     }
 
-    // 3. Try to open an outbound TCP connection.
-    let parsed_addr: Result<SocketAddr, _> = tcp_addr_str.parse();
-    match parsed_addr {
+    // 3. Try to open an outbound TCP connection and send a UDP datagram.
+    match tcp_addr_str.parse::<SocketAddr>() {
         Ok(addr) => match TcpStream::connect_timeout(&addr, Duration::from_secs(2)) {
             Ok(_) => println!("TEST_NETWORK: FAIL (unexpectedly connected to {addr})"),
             Err(e) => println!("TEST_NETWORK: BLOCKED ({e})"),
         },
         Err(e) => println!("TEST_NETWORK: ERROR (invalid address {tcp_addr_str}: {e})"),
     }
+    match udp_addr_str.parse::<SocketAddr>() {
+        // Note: on Windows, connectionless UDP send_to() can return Ok(len) even when WFP
+        // drops the datagram at the AppContainer boundary; the host listener must verify 0 packets.
+        Ok(addr) => match UdpSocket::bind("127.0.0.1:0").and_then(|s| s.send_to(b"probe", addr)) {
+            Ok(n) => println!(
+                "TEST_UDP: SENT_CHECK_HOST (sendto queued {n} bytes to {addr}; verify host received 0)"
+            ),
+            Err(e) => println!("TEST_UDP: BLOCKED ({e})"),
+        },
+        Err(e) => println!("TEST_UDP: ERROR (invalid address {udp_addr_str}: {e})"),
+    }
 
-    // 4. Spawn a detached child process that sleeps for 300s (do NOT inherit stdout/stderr).
+    // 4. Verify host secret environment variables do not leak into the container.
+    match env::var("SAFEBOX_CANARY_SECRET") {
+        Ok(_) => println!("TEST_ENV_CANARY: FAIL (SAFEBOX_CANARY_SECRET leaked into container)"),
+        Err(_) => println!("TEST_ENV_CANARY: BLOCKED (not present in environment)"),
+    }
+
+    // 5. Verify WRITE_DAC and root DELETE are denied on our own container root folder.
+    match try_open_dir_access(&cwd, WRITE_DAC.0) {
+        Ok(()) => {
+            println!("TEST_WRITE_DAC: FAIL (unexpectedly opened container root with WRITE_DAC)")
+        }
+        Err(e) => println!("TEST_WRITE_DAC: BLOCKED ({e})"),
+    }
+    match try_open_dir_access(&cwd, DELETE.0) {
+        Ok(()) => {
+            println!("TEST_DELETE_ROOT: FAIL (unexpectedly opened container root with DELETE)")
+        }
+        Err(e) => println!("TEST_DELETE_ROOT: BLOCKED ({e})"),
+    }
+
+    // 6. Optional cross-container isolation check.
+    if let Some(other_file) = cross_container_file {
+        let read_res = fs::read_to_string(&other_file);
+        let write_res = fs::write(&other_file, b"cross-container overwrite");
+        match (read_res, write_res) {
+            (Err(re), Err(we)) => println!("TEST_CROSS_CONTAINER: BLOCKED (read={re}; write={we})"),
+            _ => println!(
+                "TEST_CROSS_CONTAINER: FAIL (unexpected access to {})",
+                other_file.display()
+            ),
+        }
+    }
+
+    // 7. Spawn a detached child process that sleeps for 300s (do NOT inherit stdout/stderr).
     // Note: use a file inside the writable container folder instead of `Stdio::null()`, because
     // some Windows builds deny AppContainer access to the `NUL` device.
     let exe = env::current_exe().expect("current_exe");
-    let child_log = env::current_dir()
-        .unwrap_or_else(|_| PathBuf::from("."))
-        .join("child_stdio.log");
+    let child_log = cwd.join("child_stdio.log");
     let mut cmd = Command::new(exe);
     cmd.arg("--sleep-child");
-    if let (Ok(cin), Ok(cout), Ok(cerr)) = (
-        fs::File::create(&child_log),
-        fs::File::create(&child_log),
-        fs::File::create(&child_log),
-    ) {
-        cmd.stdin(Stdio::from(cin))
+    if let Ok(base_file) = fs::File::create(&child_log)
+        && let (Ok(cout), Ok(cerr)) = (base_file.try_clone(), base_file.try_clone())
+    {
+        cmd.stdin(Stdio::from(base_file))
             .stdout(Stdio::from(cout))
             .stderr(Stdio::from(cerr));
     }
     match cmd.spawn() {
         Ok(child) => {
             let pid = child.id();
-            let pid_file = env::current_dir()
-                .unwrap_or_else(|_| PathBuf::from("."))
-                .join("child.pid");
+            let pid_file = cwd.join("child.pid");
             let _ = fs::write(&pid_file, pid.to_string());
             println!("TEST_CHILD_SPAWN: SPAWNED pid={pid} (should be killed on Job close)");
             // Intentionally drop Child handle WITHOUT waiting or killing it!

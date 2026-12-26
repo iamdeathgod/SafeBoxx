@@ -104,6 +104,12 @@ fn full_appcontainer_isolation_probe() {
     listener.set_nonblocking(true).expect("set_nonblocking");
     let port = listener.local_addr().expect("local_addr").port();
 
+    let udp_listener = std::net::UdpSocket::bind("127.0.0.1:0").expect("bind udp listener");
+    udp_listener
+        .set_nonblocking(true)
+        .expect("set_nonblocking udp");
+    let udp_port = udp_listener.local_addr().expect("udp local_addr").port();
+
     // 1. Import probe into a new container
     let import_out = Command::new(&cli)
         .args(["import", &probe.to_string_lossy()])
@@ -161,8 +167,30 @@ fn full_appcontainer_isolation_probe() {
         "parent containers dir must NOT contain container SID {container_sid}:\n{acl_parent_txt}"
     );
 
-    // 3. Run probe inside container
+    // 2b. Import a second container B with a secret file to test cross-container isolation.
+    let import_b_out = Command::new(&cli)
+        .args(["import", &probe.to_string_lossy()])
+        .output()
+        .expect("run import B");
+    assert!(
+        import_b_out.status.success(),
+        "import B failed: {}",
+        String::from_utf8_lossy(&import_b_out.stderr)
+    );
+    let import_b_stdout = String::from_utf8_lossy(&import_b_out.stdout);
+    let id_b = parse_field(&import_b_stdout, "id");
+    let folder_b = PathBuf::from(parse_field(&import_b_stdout, "folder"));
+    let _container_b_guard = CleanupContainer {
+        cli: cli.clone(),
+        id: id_b.clone(),
+        active: true,
+    };
+    let secret_b = folder_b.join("cross_container_secret.txt");
+    fs::write(&secret_b, b"CONTAINER_B_SECRET").expect("write secret_b");
+
+    // 3. Run probe inside container A with a host secret env var canary
     let run_out = Command::new(&cli)
+        .env("SAFEBOX_CANARY_SECRET", "TOP_SECRET_HOST_VALUE")
         .args([
             "run",
             &id,
@@ -171,6 +199,8 @@ fn full_appcontainer_isolation_probe() {
             &canary.to_string_lossy(),
             &outside.to_string_lossy(),
             &format!("127.0.0.1:{port}"),
+            &secret_b.to_string_lossy(),
+            &format!("127.0.0.1:{udp_port}"),
         ])
         .output()
         .expect("run probe");
@@ -188,6 +218,10 @@ fn full_appcontainer_isolation_probe() {
         "TEST_READ_DOCS: BLOCKED",
         "TEST_WRITE_OUTSIDE: BLOCKED",
         "TEST_NETWORK: BLOCKED",
+        "TEST_ENV_CANARY: BLOCKED",
+        "TEST_WRITE_DAC: BLOCKED",
+        "TEST_DELETE_ROOT: BLOCKED",
+        "TEST_CROSS_CONTAINER: BLOCKED",
         "TEST_CHILD_SPAWN: SPAWNED pid=",
     ] {
         assert!(
@@ -195,6 +229,11 @@ fn full_appcontainer_isolation_probe() {
             "missing '{expected}' in probe output:\n{run_stdout}"
         );
     }
+    assert!(
+        run_stdout.contains("TEST_UDP: BLOCKED")
+            || run_stdout.contains("TEST_UDP: SENT_CHECK_HOST"),
+        "unexpected UDP result in probe output:\n{run_stdout}"
+    );
 
     // 4. Verify host-side effects
     match listener.accept() {
@@ -202,7 +241,18 @@ fn full_appcontainer_isolation_probe() {
         Ok((_stream, peer)) => panic!("unexpected TCP connection from {peer}"),
         Err(e) => panic!("unexpected listener error: {e}"),
     }
+    let mut udp_buf = [0u8; 64];
+    match udp_listener.recv_from(&mut udp_buf) {
+        Err(e) if e.kind() == ErrorKind::WouldBlock => {}
+        Ok((n, peer)) => panic!("unexpected UDP datagram ({n} bytes) from {peer}"),
+        Err(e) => panic!("unexpected udp listener error: {e}"),
+    }
     assert!(!outside.exists(), "outside write target should not exist");
+    assert_eq!(
+        fs::read_to_string(&secret_b).expect("read secret_b"),
+        "CONTAINER_B_SECRET",
+        "container B secret must remain untouched"
+    );
     assert!(
         folder.join("container_write_ok.txt").is_file(),
         "expected container_write_ok.txt inside container"
@@ -271,5 +321,33 @@ fn import_rejects_folder_containing_junction() {
     assert!(
         stderr.to_lowercase().contains("reparse point"),
         "expected reparse point error message, got:\n{stderr}"
+    );
+}
+
+#[test]
+fn import_rejects_folder_containing_hardlink() {
+    let cli = cli_path();
+    let probe = probe_path();
+
+    let suffix = Uuid::new_v4().simple().to_string();
+    let base = std::env::temp_dir().join(format!("safebox_it_hardlink_{suffix}"));
+    let src = base.join("src");
+    let host_secret = base.join("host_secret.txt");
+    fs::create_dir_all(&src).expect("create src");
+    fs::write(&host_secret, b"HOST_SECRET").expect("write host secret");
+    let _guard = CleanupDir(base.clone());
+
+    fs::copy(&probe, src.join("app.exe")).expect("copy probe");
+    fs::hard_link(&host_secret, src.join("smuggled.txt")).expect("create hardlink");
+
+    let out = Command::new(&cli)
+        .args(["import", &src.to_string_lossy()])
+        .output()
+        .expect("run import");
+    assert!(!out.status.success(), "import with hardlink must fail");
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.to_lowercase().contains("hardlinked file"),
+        "expected hardlinked file error message, got:\n{stderr}"
     );
 }
