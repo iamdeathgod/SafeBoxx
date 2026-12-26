@@ -7,7 +7,9 @@ use windows::Win32::Foundation::{
     ERROR_BROKEN_PIPE, HANDLE, HANDLE_FLAG_INHERIT, INVALID_HANDLE_VALUE, SetHandleInformation,
     WAIT_OBJECT_0,
 };
-use windows::Win32::Security::{SECURITY_ATTRIBUTES, SECURITY_CAPABILITIES};
+use windows::Win32::Security::{
+    PSID, SECURITY_ATTRIBUTES, SECURITY_CAPABILITIES, SID_AND_ATTRIBUTES,
+};
 use windows::Win32::Storage::FileSystem::ReadFile;
 use windows::Win32::System::Pipes::{CreatePipe, PeekNamedPipe};
 use windows::Win32::System::Threading::{
@@ -28,7 +30,8 @@ use crate::error::{Result, SafeBoxError};
 use crate::job::JobObject;
 use crate::storage::{ContainerLock, ContainerMeta, ensure_no_reparse_points, validate_meta};
 use crate::token::{
-    TokenStatus, create_non_admin_token, is_current_process_elevated, verify_isolated_token,
+    SE_GROUP_ENABLED, TokenStatus, create_non_admin_token, internet_client_capability_sid,
+    is_current_process_elevated, verify_isolated_token,
 };
 
 // Standard Win32 mitigation policy flags from winbase.h / processthreadsapi.h (all supported on
@@ -292,6 +295,59 @@ impl RunningProcess {
         })
     }
 
+    /// Reads any immediately available captured stdout/stderr bytes without blocking.
+    /// Returns `(bytes, eof_or_closed)`.
+    pub fn drain_output_chunk(&mut self, max_bytes: usize) -> (Vec<u8>, bool) {
+        let Some(reader) = self.stdout_reader.as_ref() else {
+            return (Vec::new(), true);
+        };
+        let mut out = Vec::new();
+        let mut chunk = [0u8; 4096];
+        let mut closed = false;
+
+        loop {
+            if out.len() >= max_bytes {
+                break;
+            }
+            let mut avail: u32 = 0;
+            match unsafe { PeekNamedPipe(reader.raw(), None, 0, None, Some(&mut avail), None) } {
+                Ok(()) if avail > 0 => {
+                    let remaining = max_bytes.saturating_sub(out.len());
+                    let to_read = (avail as usize).min(chunk.len()).min(remaining) as u32;
+                    let mut read: u32 = 0;
+                    match unsafe {
+                        ReadFile(
+                            reader.raw(),
+                            Some(&mut chunk[..to_read as usize]),
+                            Some(&mut read),
+                            None,
+                        )
+                    } {
+                        Ok(()) if read > 0 => out.extend_from_slice(&chunk[..read as usize]),
+                        Ok(()) => break,
+                        Err(err) if err.code() == ERROR_BROKEN_PIPE.to_hresult() => {
+                            closed = true;
+                            break;
+                        }
+                        Err(_) => {
+                            closed = true;
+                            break;
+                        }
+                    }
+                }
+                Ok(()) => break,
+                Err(_) => {
+                    closed = true;
+                    break;
+                }
+            }
+        }
+        if closed {
+            self.stdout_reader = None;
+        }
+        (out, closed)
+    }
+
     /// Terminates the entire Job Object process tree.
     pub fn stop(&self) -> Result<()> {
         self.job.terminate(1)
@@ -430,14 +486,31 @@ pub fn launch_container(meta: &ContainerMeta, opts: &LaunchOptions) -> Result<Ru
     // 1. Derive AppContainer SID (must correspond to the container's dedicated profile).
     let sid = derive_sid(&meta.profile_name)?;
 
-    // 2. Create Job Object with KILL_ON_JOB_CLOSE, resource caps, and UI restrictions before spawn.
-    let job = JobObject::new_kill_on_close()?;
+    // 2. Create Job Object with KILL_ON_JOB_CLOSE, policy resource caps, and UI restrictions.
+    let job = JobObject::new_with_policy(&meta.policy)?;
 
-    // 3. Configure SECURITY_CAPABILITIES with ZERO capabilities (no network, no private docs, etc.).
+    // 3. Configure SECURITY_CAPABILITIES (zero capabilities by default; opt-in internetClient only).
+    let mut cap_sid_bufs: Vec<Vec<u64>> = Vec::new();
+    let mut expected_cap_psids: Vec<PSID> = Vec::new();
+    let mut cap_attrs: Vec<SID_AND_ATTRIBUTES> = Vec::new();
+    if meta.policy.allow_internet {
+        let mut sid_buf = internet_client_capability_sid()?;
+        let psid = PSID(sid_buf.as_mut_ptr().cast());
+        cap_sid_bufs.push(sid_buf);
+        expected_cap_psids.push(psid);
+        cap_attrs.push(SID_AND_ATTRIBUTES {
+            Sid: psid,
+            Attributes: SE_GROUP_ENABLED,
+        });
+    }
     let sec_caps = SECURITY_CAPABILITIES {
         AppContainerSid: sid.as_psid(),
-        Capabilities: std::ptr::null_mut(),
-        CapabilityCount: 0,
+        Capabilities: if cap_attrs.is_empty() {
+            std::ptr::null_mut()
+        } else {
+            cap_attrs.as_mut_ptr()
+        },
+        CapabilityCount: cap_attrs.len() as u32,
         Reserved: 0,
     };
 
@@ -581,9 +654,13 @@ pub fn launch_container(meta: &ContainerMeta, opts: &LaunchOptions) -> Result<Ru
         ));
     }
 
-    // 5. Verify child token is AppContainer, matches container SID, has zero capabilities,
-    //    is Low integrity, non-elevated, non-admin, and has no dangerous privileges enabled.
-    let token_status = verify_isolated_token(guard.process.raw(), sid.as_psid())?;
+    // 5. Verify child token is AppContainer, matches container SID, matches expected capabilities
+    //    (zero by default), is Low integrity, non-elevated, non-admin, and has no dangerous
+    //    privileges enabled.
+    let token_status =
+        verify_isolated_token(guard.process.raw(), sid.as_psid(), &expected_cap_psids)?;
+    drop(cap_attrs);
+    drop(cap_sid_bufs);
 
     // 6. Only now resume the main thread.
     let suspend_count = unsafe { ResumeThread(guard.thread.raw()) };

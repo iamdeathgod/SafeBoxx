@@ -12,9 +12,11 @@ pub use launch::{
     CaptureResult, LaunchOptions, RunningProcess, launch_container, sanitize_terminal_output,
 };
 pub use storage::{
-    ContainerLock, ContainerMeta, containers_root, delete_container,
-    ensure_ancestors_no_reparse_points, ensure_no_reparse_points, expected_profile_name,
-    find_executables, import_app, is_reparse_point, list_containers, list_containers_with_warnings,
-    load_meta, locks_root, remove_no_follow, safebox_root, save_meta, validate_meta,
+    ContainerLock, ContainerMeta, ContainerPolicy, MAX_MEMORY_LIMIT_MB, MAX_PROCESS_LIMIT,
+    MAX_TIMEOUT_SECS, MIN_MEMORY_LIMIT_MB, MIN_PROCESS_LIMIT, MIN_TIMEOUT_SECS, containers_root,
+    delete_container, ensure_ancestors_no_reparse_points, ensure_no_reparse_points,
+    expected_profile_name, find_executables, import_app, is_reparse_point, list_containers,
+    list_containers_with_warnings, load_meta, locks_root, remove_no_follow, safebox_root,
+    save_meta, validate_meta, validate_policy,
 };
 pub use token::TokenStatus;

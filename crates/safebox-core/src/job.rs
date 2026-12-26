@@ -14,6 +14,7 @@ use windows::core::BOOL;
 
 use crate::appcontainer::OwnedHandle;
 use crate::error::{Result, SafeBoxError};
+use crate::storage::{ContainerPolicy, validate_policy};
 
 const DEFAULT_ACTIVE_PROCESS_LIMIT: u32 = 64;
 #[cfg(target_pointer_width = "64")]
@@ -29,17 +30,32 @@ pub struct JobObject {
 
 impl JobObject {
     pub fn new_kill_on_close() -> Result<Self> {
+        Self::new_with_policy(&ContainerPolicy::default())
+    }
+
+    pub fn new_with_policy(policy: &ContainerPolicy) -> Result<Self> {
+        validate_policy(policy)?;
+
         let handle = unsafe { CreateJobObjectW(None, None) }
             .map_err(|e| SafeBoxError::win32("CreateJobObjectW", e))?;
         let owned = OwnedHandle::new(handle);
+
+        let memory_limit = match policy.max_memory_mb {
+            Some(mb) => {
+                let bytes = (mb as u64).saturating_mul(1024 * 1024);
+                bytes.min(usize::MAX as u64) as usize
+            }
+            None => DEFAULT_JOB_MEMORY_LIMIT,
+        };
+        let process_limit = policy.max_processes.unwrap_or(DEFAULT_ACTIVE_PROCESS_LIMIT);
 
         let mut info = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
         info.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
             | JOB_OBJECT_LIMIT_DIE_ON_UNHANDLED_EXCEPTION
             | JOB_OBJECT_LIMIT_ACTIVE_PROCESS
             | JOB_OBJECT_LIMIT_JOB_MEMORY;
-        info.BasicLimitInformation.ActiveProcessLimit = DEFAULT_ACTIVE_PROCESS_LIMIT;
-        info.JobMemoryLimit = DEFAULT_JOB_MEMORY_LIMIT;
+        info.BasicLimitInformation.ActiveProcessLimit = process_limit;
+        info.JobMemoryLimit = memory_limit;
 
         unsafe {
             SetInformationJobObject(
@@ -51,14 +67,16 @@ impl JobObject {
         }
         .map_err(|e| SafeBoxError::win32("SetInformationJobObject(ExtendedLimit)", e))?;
 
+        let mut ui_flags = JOB_OBJECT_UILIMIT_SYSTEMPARAMETERS
+            | JOB_OBJECT_UILIMIT_DISPLAYSETTINGS
+            | JOB_OBJECT_UILIMIT_GLOBALATOMS
+            | JOB_OBJECT_UILIMIT_EXITWINDOWS
+            | JOB_OBJECT_UILIMIT_DESKTOP;
+        if !policy.allow_clipboard {
+            ui_flags |= JOB_OBJECT_UILIMIT_READCLIPBOARD | JOB_OBJECT_UILIMIT_WRITECLIPBOARD;
+        }
         let ui_limits = JOBOBJECT_BASIC_UI_RESTRICTIONS {
-            UIRestrictionsClass: JOB_OBJECT_UILIMIT_READCLIPBOARD
-                | JOB_OBJECT_UILIMIT_WRITECLIPBOARD
-                | JOB_OBJECT_UILIMIT_SYSTEMPARAMETERS
-                | JOB_OBJECT_UILIMIT_DISPLAYSETTINGS
-                | JOB_OBJECT_UILIMIT_GLOBALATOMS
-                | JOB_OBJECT_UILIMIT_EXITWINDOWS
-                | JOB_OBJECT_UILIMIT_DESKTOP,
+            UIRestrictionsClass: ui_flags,
         };
 
         unsafe {
